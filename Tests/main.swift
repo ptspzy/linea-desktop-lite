@@ -26,7 +26,7 @@ expect(
     audioURL: URL(fileURLWithPath: "/tmp/sample.wav")
   ) == [
     "--backend", "qwen3", "-m", "/models/qwen.gguf", "-f", "/tmp/sample.wav",
-    "-np", "-nt", "-l", "auto", "--lid-backend", "off",
+    "-np", "-nt", "-l", "zh", "--lid-backend", "off",
     "--hotwords", "Qwen3-ASR, 0.6B, 4-bit, MLX, dev, develop, release, hotfix, feature, bugfix",
   ]
 )
@@ -46,7 +46,7 @@ expect(
   qwenServerArguments(modelURL: URL(fileURLWithPath: "/models/qwen.gguf"), port: 17_999) == [
     "--server", "--host", "127.0.0.1", "--port", "17999",
     "--backend", "qwen3", "-m", "/models/qwen.gguf", "-np", "-nt",
-    "-l", "auto", "--lid-backend", "off", "--ws-port", "-1", "--wyoming-port", "-1",
+    "-l", "zh", "--lid-backend", "off", "--ws-port", "-1", "--wyoming-port", "-1",
   ]
 )
 let serverTranscript = try qwenServerTranscript(#"{"text":"  预热后更快。\n"}"#)
@@ -493,8 +493,12 @@ expect(HistoryStore(url: corruptHistoryURL).entries == [history[0]])
 try? FileManager.default.removeItem(at: corruptHistoryURL.deletingLastPathComponent())
 
 try await runInputRegressionTests()
+try runCaptureRegressionTests()
 runRecognitionRegressionTests()
 try runHistoryRegressionTests()
 try runTextRegressionTests()
+try await runDynamicAndLLMRegressionTests()
 try await runUpdateRegressionTests()
+try await runModelDownloadAndRedesignRegressionTests()
+try runEnduranceRegressionTests()
 print("Tests ok")

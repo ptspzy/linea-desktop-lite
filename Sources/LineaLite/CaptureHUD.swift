@@ -5,12 +5,65 @@ import QuartzCore
 final class CaptureHUD {
   private let size = NSSize(width: 118, height: 30)
   private let panel: NSPanel
+  private let previewPanel: NSPanel
+  private let previewContainer: NSView
+  private let previewBackgroundLayer: CALayer
+  private let previewLabel: NSTextField
+  private let previewFont = NSFont.systemFont(ofSize: 13.5, weight: .regular)
+  private let previewParagraphStyle: NSParagraphStyle
+  private let previewConfirmedColor = NSColor(srgbRed: 0.96, green: 0.95, blue: 0.92, alpha: 0.97)
+  private let previewDraftColor = NSColor(srgbRed: 0.78, green: 0.76, blue: 0.70, alpha: 0.84)
   private var bars: [(layer: CALayer, height: CGFloat)] = []
   private var phase: CGFloat = 0
   private var hideWorkItem: DispatchWorkItem?
+  private var currentScreen: NSScreen?
+  private var previewAnchorRect: NSRect?
+  private var lastPreviewConfirmed = ""
+  private var lastPreviewDraft = ""
+  private var lastPreviewAnchorRect: NSRect?
+  private weak var processingFillLayer: CALayer?
+
+  var isLivePreviewVisible: Bool { previewPanel.isVisible }
+  var livePreviewText: String { previewLabel.stringValue }
+  var livePreviewFrameForTesting: NSRect { previewPanel.frame }
 
   init() {
-    panel = NSPanel(
+    panel = Self.makeFloatingPanel(size: size, hasShadow: false)
+    previewPanel = Self.makeFloatingPanel(size: NSSize(width: 118, height: 34), hasShadow: true)
+
+    let paragraph = NSMutableParagraphStyle()
+    paragraph.lineSpacing = 2.5
+    paragraph.lineBreakMode = .byWordWrapping
+    paragraph.alignment = .left
+    previewParagraphStyle = paragraph
+
+    let container = NSView(frame: NSRect(origin: .zero, size: NSSize(width: 118, height: 34)))
+    container.wantsLayer = true
+    let layer = CALayer()
+    layer.frame = container.bounds
+    layer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
+    layer.backgroundColor = NSColor(srgbRed: 0.118, green: 0.114, blue: 0.106, alpha: 0.94).cgColor
+    layer.cornerRadius = 12
+    layer.borderWidth = 1
+    layer.borderColor = NSColor(srgbRed: 0.78, green: 0.76, blue: 0.70, alpha: 0.24).cgColor
+    container.layer = layer
+    previewContainer = container
+    previewBackgroundLayer = layer
+
+    let label = NSTextField(wrappingLabelWithString: "")
+    label.font = previewFont
+    label.maximumNumberOfLines = 3
+    label.lineBreakMode = .byTruncatingHead
+    label.isSelectable = false
+    label.isEditable = false
+    label.drawsBackground = false
+    label.isBezeled = false
+    container.addSubview(label)
+    previewLabel = label
+  }
+
+  private static func makeFloatingPanel(size: NSSize, hasShadow: Bool) -> NSPanel {
+    let panel = NSPanel(
       contentRect: NSRect(origin: .zero, size: size),
       styleMask: [.borderless, .nonactivatingPanel, .hudWindow],
       backing: .buffered,
@@ -32,34 +85,71 @@ final class CaptureHUD {
     panel.isOpaque = false
     panel.backgroundColor = .clear
     panel.ignoresMouseEvents = true
-    panel.hasShadow = false
+    panel.hasShadow = hasShadow
     panel.alphaValue = 0.98
     panel.animationBehavior = .none
     panel.isReleasedWhenClosed = false
+    return panel
   }
 
   func showStarting() {
+    currentScreen = nil
+    hideLivePreview()
     showProcessing("准备中")
     panel.setAccessibilityLabel("麦克风启动中")
   }
 
-  func showRecording(latched: Bool = false) {
+  func showRecording(latched: Bool = false, modeBadge: String? = nil) {
+    let wasAlreadyRecording = !bars.isEmpty && panel.isVisible
+    if !wasAlreadyRecording {
+      currentScreen = nil
+      hideLivePreview()
+    }
     cancelPendingHide()
     phase = 0
-    let root = makeRoot()
+    let trimmedBadge = modeBadge?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let badgeText = (trimmedBadge?.isEmpty == false) ? trimmedBadge : nil
+    let badgeFont = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+    let badgeLabel: NSTextField?
+    let badgeWidth: CGFloat
+    let badgeHeight: CGFloat
+    if let badgeText {
+      let label = NSTextField(labelWithString: badgeText)
+      label.font = badgeFont
+      label.textColor = NSColor(srgbRed: 0.667, green: 0.647, blue: 0.604, alpha: 0.96)
+      label.alignment = .center
+      label.usesSingleLineMode = true
+      label.maximumNumberOfLines = 1
+      label.lineBreakMode = .byClipping
+      label.sizeToFit()
+      badgeWidth = ceil(min(96, max(48, label.frame.width + 6)))
+      badgeHeight = ceil(label.frame.height)
+      badgeLabel = label
+    } else {
+      badgeWidth = 0
+      badgeHeight = 0
+      badgeLabel = nil
+    }
+    let pillSize: NSSize = badgeLabel != nil
+      ? NSSize(width: size.width + 18 + badgeWidth, height: size.height)
+      : size
+    let root = makeRoot(customSize: badgeLabel != nil ? pillSize : nil)
     let indicator = CALayer()
     indicator.name = "recording-indicator"
     indicator.frame = NSRect(x: 9, y: 10, width: 10, height: 10)
     indicator.cornerRadius = 5
     indicator.borderWidth = 1
-    indicator.borderColor = NSColor.systemRed.withAlphaComponent(0.45).cgColor
+    indicator.borderColor = NSColor(srgbRed: 0.933, green: 0.498, blue: 0.471, alpha: 0.48).cgColor
     let mark = CALayer()
     mark.frame = NSRect(x: 3, y: 3, width: 4, height: 4)
     mark.cornerRadius = latched ? 0.8 : 2
-    mark.backgroundColor = NSColor.systemRed.withAlphaComponent(0.85).cgColor
+    mark.backgroundColor = NSColor(srgbRed: 0.933, green: 0.498, blue: 0.471, alpha: 0.92).cgColor
     indicator.addSublayer(mark)
     root.addSublayer(indicator)
-    panel.setAccessibilityLabel(latched ? "持续录音中，再按快捷键结束" : "录音中，松开快捷键结束")
+    let modeSuffix = badgeText.map { "，\($0)" } ?? ""
+    panel.setAccessibilityLabel(
+      latched ? "持续录音中\(modeSuffix)，再按快捷键结束" : "录音中\(modeSuffix)，松开快捷键结束"
+    )
     let heights: [CGFloat] = [8, 14, 21, 12, 26, 17, 23, 13, 19, 15, 9, 18, 11]
     let width: CGFloat = 3
     let gap: CGFloat = 3.5
@@ -77,12 +167,167 @@ final class CaptureHUD {
       root.addSublayer(layer)
       return (layer, baseHeight)
     }
-    show(root)
+
+    if let badgeLabel {
+      let sepX = size.width - 2
+      let separator = CALayer()
+      separator.name = "recording-mode-separator"
+      separator.frame = NSRect(x: sepX, y: 9, width: 1, height: pillSize.height - 18)
+      separator.backgroundColor = NSColor(srgbRed: 0.78, green: 0.76, blue: 0.70, alpha: 0.22).cgColor
+      root.addSublayer(separator)
+
+      show(root, customSize: pillSize)
+      if let contentView = panel.contentView {
+        let labelY = floor((pillSize.height - badgeHeight) / 2)
+        badgeLabel.frame = NSRect(x: sepX + 7, y: labelY, width: badgeWidth, height: badgeHeight)
+        contentView.addSubview(badgeLabel)
+      }
+    } else {
+      show(root)
+    }
+    if wasAlreadyRecording && previewPanel.isVisible {
+      repositionLivePreview()
+    }
+  }
+
+  func updateLiveTranscript(confirmed: String, draft: String, anchorRect: NSRect? = nil) {
+    let cleanConfirmed = confirmed.trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleanDraft = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanConfirmed.isEmpty || !cleanDraft.isEmpty else {
+      hideLivePreview()
+      return
+    }
+    if previewPanel.isVisible,
+       cleanConfirmed == lastPreviewConfirmed,
+       cleanDraft == lastPreviewDraft,
+       anchorRect == lastPreviewAnchorRect {
+      return
+    }
+    lastPreviewConfirmed = cleanConfirmed
+    lastPreviewDraft = cleanDraft
+    lastPreviewAnchorRect = anchorRect
+    previewAnchorRect = anchorRect
+
+    func makeAttributed(confirmedText: String, draftText: String) -> NSMutableAttributedString {
+      let result = NSMutableAttributedString()
+      if !confirmedText.isEmpty {
+        result.append(NSAttributedString(string: confirmedText, attributes: [
+          .font: previewFont,
+          .foregroundColor: previewConfirmedColor,
+          .paragraphStyle: previewParagraphStyle,
+        ]))
+      }
+      if !draftText.isEmpty {
+        if !confirmedText.isEmpty,
+           let last = confirmedText.last, let first = draftText.first,
+           last.isASCII, first.isASCII, (last.isLetter || last.isNumber || ".?!,:;".contains(last)),
+           (first.isLetter || first.isNumber) {
+          result.append(NSAttributedString(string: " ", attributes: [
+            .font: previewFont,
+            .foregroundColor: previewDraftColor,
+            .paragraphStyle: previewParagraphStyle,
+          ]))
+        }
+        result.append(NSAttributedString(string: draftText, attributes: [
+          .font: previewFont,
+          .foregroundColor: previewDraftColor,
+          .paragraphStyle: previewParagraphStyle,
+        ]))
+      }
+      return result
+    }
+
+    let screen = screenForLivePreview()
+    let maxTextWidth = min(500, max(220, (screen?.visibleFrame.width ?? 800) - 88))
+    var displayConfirmed = cleanConfirmed
+    var displayDraft = cleanDraft
+    var attributed = makeAttributed(confirmedText: displayConfirmed, draftText: displayDraft)
+    var measured = attributed.boundingRect(
+      with: NSSize(width: maxTextWidth, height: 400),
+      options: [.usesLineFragmentOrigin, .usesFontLeading]
+    )
+    // Trim oldest leading characters with "…" when text overflows 3 lines so newest tail words stay visible.
+    let maxThreeLineHeight: CGFloat = 72
+    var trimGuard = 0
+    while measured.height > maxThreeLineHeight && trimGuard < 16 {
+      trimGuard += 1
+      let bodyConfirmed = displayConfirmed.hasPrefix("…") ? String(displayConfirmed.dropFirst()) : displayConfirmed
+      if bodyConfirmed.count > 6 {
+        let drop = max(4, bodyConfirmed.count / 3)
+        displayConfirmed = "…" + String(bodyConfirmed.dropFirst(drop))
+      } else if !bodyConfirmed.isEmpty {
+        displayConfirmed = ""
+      } else {
+        let bodyDraft = displayDraft.hasPrefix("…") ? String(displayDraft.dropFirst()) : displayDraft
+        guard bodyDraft.count > 12 else { break }
+        let drop = max(4, bodyDraft.count / 3)
+        displayDraft = "…" + String(bodyDraft.dropFirst(drop))
+      }
+      attributed = makeAttributed(confirmedText: displayConfirmed, draftText: displayDraft)
+      measured = attributed.boundingRect(
+        with: NSSize(width: maxTextWidth, height: 400),
+        options: [.usesLineFragmentOrigin, .usesFontLeading]
+      )
+    }
+    let textWidth = ceil(min(maxTextWidth, max(90, measured.width + 8)))
+    let textHeight = ceil(min(88, max(19, measured.height + 4)))
+    let horizontalPad: CGFloat = 14
+    let verticalPad: CGFloat = 8
+    let bubbleSize = NSSize(
+      width: max(size.width, textWidth + horizontalPad * 2),
+      height: textHeight + verticalPad * 2
+    )
+    let targetFrame = livePreviewFrame(for: bubbleSize)
+
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    previewContainer.frame = NSRect(origin: .zero, size: bubbleSize)
+    previewBackgroundLayer.frame = previewContainer.bounds
+    previewBackgroundLayer.contentsScale = screen?.backingScaleFactor ?? 2
+    previewLabel.attributedStringValue = attributed
+    previewLabel.frame = NSRect(
+      x: horizontalPad,
+      y: verticalPad,
+      width: bubbleSize.width - horizontalPad * 2,
+      height: bubbleSize.height - verticalPad * 2
+    )
+    if previewLabel.superview !== previewContainer {
+      previewLabel.removeFromSuperview()
+      previewContainer.addSubview(previewLabel)
+    }
+    if previewPanel.contentView !== previewContainer {
+      previewPanel.contentView = previewContainer
+    }
+    if previewPanel.frame != targetFrame {
+      previewPanel.setFrame(targetFrame, display: true)
+    }
+    CATransaction.commit()
+
+    previewPanel.setAccessibilityLabel("实时识别：\(attributed.string)")
+    if !previewPanel.isVisible {
+      previewPanel.orderFrontRegardless()
+    }
+  }
+
+  func hideLivePreview() {
+    previewAnchorRect = nil
+    lastPreviewConfirmed = ""
+    lastPreviewDraft = ""
+    lastPreviewAnchorRect = nil
+    if previewPanel.isVisible {
+      previewPanel.orderOut(nil)
+    }
+    if previewPanel.contentView != nil {
+      previewPanel.contentView = nil
+    }
+    previewLabel.stringValue = ""
   }
 
   func setLevel(_ level: Double) {
-    let level = CGFloat(max(0, min(level, 1)))
-    phase = level == 0 ? 0 : phase + 0.40 + level * 1.18
+    guard !bars.isEmpty else { return }
+    let level = CGFloat(level.isFinite ? max(0, min(level, 1)) : 0)
+    let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    phase = level == 0 || reduceMotion ? 0 : phase + 0.40 + level * 1.18
 
     CATransaction.begin()
     CATransaction.setDisableActions(true)
@@ -99,6 +344,14 @@ final class CaptureHUD {
 
   func showProcessing(_ title: String = "识别中") {
     cancelPendingHide()
+    let carriedWidth: CGFloat
+    if let prev = processingFillLayer,
+       let w = prev.presentation()?.bounds.width ?? Optional(prev.bounds.width),
+       w.isFinite, w > 4 {
+      carriedWidth = min(w, (size.width - 4) * 0.85)
+    } else {
+      carriedWidth = 4
+    }
     bars = []
     let root = makeRoot()
     let clip = CALayer()
@@ -115,37 +368,26 @@ final class CaptureHUD {
     fill.masksToBounds = true
     fill.backgroundColor = NSColor(srgbRed: 0.73, green: 0.72, blue: 0.68, alpha: 0.32).cgColor
     clip.addSublayer(fill)
+    processingFillLayer = fill
 
     // A waiting affordance, not measured ASR progress: reserve the last 10% for completion.
     let advance = CABasicAnimation(keyPath: "bounds.size.width")
-    advance.fromValue = 4
+    advance.fromValue = carriedWidth
     advance.toValue = fill.bounds.width
     advance.duration = 8
     advance.timingFunction = CAMediaTimingFunction(name: .easeOut)
     fill.add(advance, forKey: "processing-advance")
-
-    let sheen = CAGradientLayer()
-    sheen.name = "processing-sheen"
-    sheen.frame = NSRect(x: -32, y: 0, width: 32, height: clip.bounds.height)
-    sheen.colors = [NSColor.clear.cgColor, NSColor.white.withAlphaComponent(0.12).cgColor, NSColor.clear.cgColor]
-    sheen.startPoint = CGPoint(x: 0, y: 0.5)
-    sheen.endPoint = CGPoint(x: 1, y: 0.5)
-    fill.addSublayer(sheen)
-    let sweep = CABasicAnimation(keyPath: "position.x")
-    sweep.fromValue = -16
-    sweep.toValue = clip.bounds.width + 16
-    sweep.duration = 1.8
-    sweep.repeatCount = .infinity
-    sheen.add(sweep, forKey: "processing-sweep")
 
     show(root)
     panel.setAccessibilityLabel(title)
   }
 
   func showComplete() {
-    let previous = panel.contentView?.layer?.sublayers?.first?.sublayers?.first
+    hideLivePreview()
+    let previous = processingFillLayer
     let previousWidth = previous?.name == "processing-fill"
       ? (previous?.presentation()?.bounds.width ?? previous?.bounds.width) : nil
+    processingFillLayer = nil
     let root = makeRoot()
     let clip = CALayer()
     clip.frame = NSRect(x: 2, y: 2, width: size.width - 4, height: size.height - 4)
@@ -170,18 +412,41 @@ final class CaptureHUD {
   }
 
   func showCopied() {
-    show(makeRoot())
-    let message = NSTextField(labelWithString: "已复制 · ⌘V 粘贴")
+    showNotice(
+      "已复制 · ⌘V 粘贴",
+      accessibilityLabel: "已复制，未自动写入，请手动粘贴",
+      color: .systemYellow,
+      duration: 3
+    )
+  }
+
+  func showNotice(
+    _ text: String,
+    accessibilityLabel: String? = nil,
+    color: NSColor = NSColor(srgbRed: 0.96, green: 0.95, blue: 0.92, alpha: 0.97),
+    duration: TimeInterval = 2.6
+  ) {
+    hideLivePreview()
+    processingFillLayer = nil
+    let message = NSTextField(labelWithString: text)
     message.font = .systemFont(ofSize: 11, weight: .medium)
-    message.textColor = .systemYellow
+    message.textColor = color
     message.alignment = .center
-    message.frame = NSRect(x: 6, y: 8, width: size.width - 12, height: 15)
+    message.lineBreakMode = .byTruncatingTail
+    let maxPillWidth = max(240, ((currentScreen ?? activeScreen())?.visibleFrame.width ?? 800) - 48)
+    let pillWidth = min(maxPillWidth, max(size.width, ceil(message.intrinsicContentSize.width) + 18))
+    let pillSize = NSSize(width: pillWidth, height: size.height)
+    let root = makeRoot(customSize: pillSize)
+    show(root, customSize: pillSize)
+    message.frame = NSRect(x: 6, y: 8, width: pillSize.width - 12, height: 15)
     panel.contentView?.addSubview(message)
-    panel.setAccessibilityLabel("已复制，未自动写入，请手动粘贴")
-    hide(after: 3)
+    panel.setAccessibilityLabel(accessibilityLabel ?? text)
+    hide(after: duration)
   }
 
   func showError() {
+    hideLivePreview()
+    processingFillLayer = nil
     let root = makeRoot(error: true)
     let heights: [CGFloat] = [6, 14, 6]
     let width: CGFloat = 3
@@ -207,19 +472,34 @@ final class CaptureHUD {
 
   func hide() {
     cancelPendingHide()
+    hideLivePreview()
+    currentScreen = nil
+    processingFillLayer = nil
     bars = []
+    if let rootLayer = panel.contentView?.layer {
+      Self.removeAnimationsRecursively(from: rootLayer)
+    }
     panel.orderOut(nil)
     panel.contentView = nil
   }
 
-  private func makeRoot(error: Bool = false) -> CALayer {
+  private static func removeAnimationsRecursively(from layer: CALayer) {
+    layer.removeAllAnimations()
+    for sublayer in layer.sublayers ?? [] {
+      removeAnimationsRecursively(from: sublayer)
+    }
+  }
+
+  private func makeRoot(error: Bool = false, customSize: NSSize? = nil) -> CALayer {
+    bars = []
+    let pillSize = customSize ?? size
     let root = CALayer()
-    root.frame = NSRect(origin: .zero, size: size)
-    root.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
+    root.frame = NSRect(origin: .zero, size: pillSize)
+    root.contentsScale = activeScreen()?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
     root.backgroundColor = error
       ? NSColor(srgbRed: 0.12, green: 0.095, blue: 0.092, alpha: 0.92).cgColor
       : NSColor(srgbRed: 0.118, green: 0.114, blue: 0.106, alpha: 0.92).cgColor
-    root.cornerRadius = size.height / 2
+    root.cornerRadius = pillSize.height / 2
     root.borderWidth = 1
     root.borderColor = error
       ? NSColor(srgbRed: 0.92, green: 0.42, blue: 0.38, alpha: 0.25).cgColor
@@ -227,26 +507,83 @@ final class CaptureHUD {
     return root
   }
 
-  private func show(_ root: CALayer) {
+  private func show(_ root: CALayer, customSize: NSSize? = nil) {
     cancelPendingHide()
-    let view = NSView(frame: NSRect(origin: .zero, size: size))
+    let pillSize = customSize ?? size
+    let view = NSView(frame: NSRect(origin: .zero, size: pillSize))
     view.wantsLayer = true
     view.layer = root
     panel.contentView = view
-    panel.setFrame(panelFrame(), display: true)
+    panel.setFrame(panelFrame(for: pillSize), display: true)
     panel.orderFrontRegardless()
   }
 
-  private func panelFrame() -> NSRect {
+  private func activeScreen() -> NSScreen? {
+    if let anchor = previewAnchorRect {
+      let center = NSPoint(x: anchor.midX, y: anchor.midY)
+      if let matched = NSScreen.screens.first(where: { $0.frame.contains(center) }) {
+        return matched
+      }
+    }
     let mouse = NSEvent.mouseLocation
-    let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
-    guard let screen else { return NSRect(x: 420, y: 80, width: size.width, height: size.height) }
+    return NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
+  }
+
+  private func panelFrame(for pillSize: NSSize? = nil) -> NSRect {
+    let pill = pillSize ?? size
+    let screen = (previewAnchorRect == nil ? currentScreen : nil) ?? activeScreen()
+    currentScreen = screen
+    guard let screen else { return NSRect(x: 420, y: 80, width: pill.width, height: pill.height) }
+    let minY = max(screen.visibleFrame.minY + 24, screen.frame.minY + 104)
     return NSRect(
-      x: screen.frame.midX - size.width / 2,
-      y: screen.frame.minY + 104,
-      width: size.width,
-      height: size.height
+      x: screen.frame.midX - pill.width / 2,
+      y: minY,
+      width: pill.width,
+      height: pill.height
     )
+  }
+
+  private func screenForLivePreview() -> NSScreen? {
+    if let anchor = previewAnchorRect {
+      let center = NSPoint(x: anchor.midX, y: anchor.midY)
+      if let matched = NSScreen.screens.first(where: { $0.frame.contains(center) }) {
+        currentScreen = matched
+        return matched
+      }
+    }
+    return currentScreen ?? activeScreen()
+  }
+
+  private func livePreviewFrame(for bubbleSize: NSSize) -> NSRect {
+    let screen = screenForLivePreview()
+    let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+    if let anchor = previewAnchorRect {
+      let minX = visible.minX + 16
+      let maxX = max(minX, visible.maxX - bubbleSize.width - 16)
+      let clampedX = min(max(anchor.midX - bubbleSize.width / 2, minX), maxX)
+      let aboveY = anchor.maxY + 12
+      let y: CGFloat
+      if aboveY + bubbleSize.height <= visible.maxY - 12 {
+        y = max(visible.minY + 12, aboveY)
+      } else {
+        let belowY = anchor.minY - bubbleSize.height - 12
+        let maxY = max(visible.minY + 12, visible.maxY - bubbleSize.height - 12)
+        y = min(max(belowY, visible.minY + 12), maxY)
+      }
+      return NSRect(x: clampedX, y: y, width: bubbleSize.width, height: bubbleSize.height)
+    }
+    let baseFrame = panel.isVisible ? panel.frame : panelFrame()
+    let rawX = baseFrame.midX - bubbleSize.width / 2
+    let minX = visible.minX + 20
+    let maxX = max(minX, visible.maxX - bubbleSize.width - 20)
+    let clampedX = min(max(rawX, minX), maxX)
+    let y = min(baseFrame.maxY + 10, visible.maxY - bubbleSize.height - 16)
+    return NSRect(x: clampedX, y: y, width: bubbleSize.width, height: bubbleSize.height)
+  }
+
+  private func repositionLivePreview() {
+    guard previewPanel.isVisible else { return }
+    previewPanel.setFrame(livePreviewFrame(for: previewPanel.frame.size), display: true)
   }
 
   private func hide(after delay: TimeInterval) {

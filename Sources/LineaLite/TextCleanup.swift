@@ -1,8 +1,5 @@
 import Foundation
 
-private let semanticUnitExpression = try! NSRegularExpression(
-  pattern: #"\p{Han}|[A-Za-z0-9]+(?:[._/-][A-Za-z0-9]+)*"#
-)
 private let punctuationSpacingExpression = try! NSRegularExpression(
   pattern: #"\s+([，。！？；：,!?;:])"#
 )
@@ -16,7 +13,7 @@ private let inlineListMarkerExpression = try! NSRegularExpression(
   pattern: #"(?:^|[\s：:,，；;。.!！？?])([一二两三四五六七八九十]|[1-9][0-9]*)(?:[、.．)]?)\s*"#
 )
 private let spokenListMarkerExpression = try! NSRegularExpression(
-  pattern: #"(?:^|[\s：:,，；;。.!！？?])(?:第([一二两三四五六七八九十]|[1-9][0-9]*)(?:[点项条步](?:是)?|(?![0-9零〇一二两三四五六七八九十百千万天年月季代名届次级层章节集册卷组轮版位个部]))|([一二两三四五六七八九十]|[1-9][0-9]*)点是)[，,。.!！？?：:；;、\s]*"#
+  pattern: #"(?:^|[\s：:,，；;。.!！？?])(?:第([一二两三四五六七八九十]|[1-9][0-9]*)(?:[点项条步](?:是)?|(?![0-9零〇一二两三四五六七八九十百千万天年月季代名届次级层章节集册卷组轮版位个部批期行列页周类种段句场篇题件份套方遍回站]))|([一二两三四五六七八九十]|[1-9][0-9]*)点是)[，,。.!！？?：:；;、\s]*"#
 )
 private let compactThreeItemListExpression = try! NSRegularExpression(
   pattern: #"^(.*?有\s*(?:三|3)(?:种|个|项|点|条|类|份|组|步|方面|段)?)[：:.．]?\s*(?:一|1)[、.．)]?\s*(.+?)(?:二|2)[、.．)]?\s*(.+?)(?:三|3)[、.．)]?\s*(.+?)[。.!！？?]?$"#
@@ -26,10 +23,91 @@ private let numberedListMarkerExpression = try! NSRegularExpression(
 )
 private let paragraphCues = ["后续的话", "另外的话", "另一方面", "接下来", "另外", "最后"]
 private let sentenceEndings: Set<Character> = ["。", "！", "？", ".", "!", "?"]
+private let expressiveEndings: Set<Character> = ["？", "?", "！", "!"]
 private let terminalPunctuation: Set<Character> = ["，", "。", "！", "？", "；", "：", "、", ",", ".", "!", "?", ";", ":"]
+private let strippableSingleSentencePunctuation: Set<Character> = ["，", "。", "；", "：", "、", ",", ".", ";", ":"]
 private let listTrimCharacters = CharacterSet.whitespacesAndNewlines.union(
   CharacterSet(charactersIn: "，,；;。.!！？?：:、")
 )
+private let listItemTrimCharacters = listTrimCharacters.subtracting(CharacterSet(charactersIn: "."))
+private let questionCues = ["吗", "么", "呢", "为什么", "怎么样", "怎么办", "是什么", "有什么区别", "有什么不同"]
+private let spokenNumberTimePrefixes = [
+  "上午", "下午", "晚上", "凌晨", "中午", "早上", "早晨", "傍晚",
+  "今天", "明天", "后天", "今晚", "明晚", "明早", "大概", "定在",
+  "周一", "周二", "周三", "周四", "周五", "周六", "周日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期天",
+]
+private let spokenNumberTimeSuffixes = [
+  "刻", "分", "秒", "钟", "半", "整", "左右", "前后",
+  "出发", "见", "开会", "开始", "结束", "集合", "到", "上线", "发版",
+]
+private let statusCodeInitials: Set<Character> = ["一", "二", "三", "四", "五"]
+private let statusCodeSuffixes = ["错误", "报错", "状态码", "异常"]
+private let durationSuffixes = ["秒", "毫秒"]
+private let spokenNumberIdioms: Set<String> = ["七七八八", "三三两两", "三三五五"]
+private let exampleContextNames: Set<String> = ["比如说", "比如", "例如"]
+private let spokenDevAliases: Set<String> = ["戴夫", "德夫", "迪夫"]
+private let terminalAppNames: Set<String> = [
+  "terminal", "终端", "iterm", "iterm2", "warp", "alacritty", "kitty", "wezterm", "ghostty", "hyper", "tabby", "rio",
+]
+private let terminalBundleIdentifiers: Set<String> = [
+  "com.apple.terminal",
+  "com.googlecode.iterm2",
+  "dev.warp.warp-stable",
+  "dev.warp.warp-preview",
+  "com.mitchellh.ghostty",
+  "org.alacritty",
+  "io.alacritty",
+  "net.kovidgoyal.kitty",
+  "com.github.wez.wezterm",
+  "co.zeit.hyper",
+  "org.tabby",
+  "com.raphaelamorim.rio",
+]
+private let codeEditorAppNamesSet: Set<String> = [
+  "cursor", "code", "visual studio code", "xcode", "zed", "windsurf", "antigravity",
+  "t3 code", "intellij idea", "webstorm", "goland", "pycharm", "android studio",
+  "sublime text", "nova", "fleet",
+]
+private let codeEditorBundleIdentifiers: Set<String> = [
+  "com.todesktop.230313mzl4w4u92", // Cursor
+  "com.microsoft.vscode",
+  "com.microsoft.vscodeinsiders",
+  "com.apple.dt.xcode",
+  "dev.zed.zed",
+  "com.exafunction.windsurf",
+  "com.jetbrains.intellij",
+  "com.jetbrains.intellij.ce",
+  "com.jetbrains.webstorm",
+  "com.jetbrains.goland",
+  "com.jetbrains.pycharm",
+  "com.google.android.studio",
+  "com.sublimetext.4",
+  "com.panic.nova",
+]
+private let chatAppNamesSet: Set<String> = [
+  "wechat", "微信", "feishu", "飞书", "lark", "slack", "discord", "messages", "信息",
+  "telegram", "dingtalk", "钉钉", "qq", "whatsapp", "wecom", "企业微信",
+]
+private let chatBundleIdentifiers: Set<String> = [
+  "com.tencent.xinwechat",
+  "com.electron.lark",
+  "com.bytedance.feishu",
+  "com.tinyspeck.slackmacgap",
+  "com.hnc.discord",
+  "com.apple.mobilesms",
+  "ru.keepcoder.telegram",
+  "com.alibaba.dingtalkmac",
+  "com.tencent.qq",
+  "net.whatsapp.whatsapp",
+  "com.tencent.weworkmac",
+]
+private let bareChineseNumeralCompounds: Set<String> = [
+  "一起", "一直", "一般", "一下", "一样", "一定", "一些", "一个", "一次", "一点", "一套", "一种",
+  "二次", "二维", "二手", "二级", "二线", "二话", "二楼",
+  "三方", "三天", "三角", "三次", "三个", "三点", "三年", "三楼", "三线",
+]
+private let spokenNumberBoundaryChars: Set<Character> = ["，", "。", "！", "？", "；", "：", "、", ",", ".", "!", "?", ";", ":", "（", "）"]
+private let cueBoundaryChars: Set<Character> = ["。", "！", "？", ".", "!", "?", "；", ";"]
 private let chineseNumbers = [
   "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
   "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
@@ -38,43 +116,94 @@ private let measurementUnitInitials: Set<Character> = [
   "米", "厘", "元", "斤", "克", "秒", "分", "时", "年", "月", "日", "岁", "层", "楼", "度",
 ]
 
-func cleanedTranscript(_ value: String) -> String {
-  value
-    .components(separatedBy: .whitespacesAndNewlines)
-    .filter { !$0.isEmpty }
-    .joined(separator: " ")
+@inline(__always)
+private func isCleanedWhitespace(_ ch: Character) -> Bool {
+  ch.isWhitespace || ch == "\u{200B}"
 }
 
-func formattedTranscript(_ value: String, paragraphBreaks: Bool = true) -> String {
+func cleanedTranscript(_ value: String) -> String {
+  guard !value.isEmpty else { return "" }
+  var needsWork = false
+  var prevWasSpace = true
+  for ch in value {
+    if ch == " " {
+      if prevWasSpace { needsWork = true; break }
+      prevWasSpace = true
+    } else if isCleanedWhitespace(ch) {
+      needsWork = true
+      break
+    } else {
+      prevWasSpace = false
+    }
+  }
+  if !needsWork && !prevWasSpace { return value }
+  return value.split(whereSeparator: isCleanedWhitespace).joined(separator: " ")
+}
+
+func formattedTranscript(
+  _ value: String,
+  paragraphBreaks: Bool = true,
+  removeFillerWords: Bool = false,
+  cjkLatinSpacing: Bool = false
+) -> String {
+  autoreleasepool {
+    let base = formattedTranscriptBody(value, paragraphBreaks: paragraphBreaks, removeFillerWords: removeFillerWords)
+    return cjkLatinSpacing ? formattedCJKSpacing(base) : base
+  }
+}
+
+private func formattedTranscriptBody(
+  _ value: String,
+  paragraphBreaks: Bool,
+  removeFillerWords: Bool
+) -> String {
   // Preformatted code is literal, including indentation and line breaks.
   if value.contains("```") {
     return paragraphBreaks ? value.trimmingCharacters(in: .whitespacesAndNewlines) : cleanedTranscript(value)
   }
-  let value = normalizedDeveloperIdentifiers(value)
+  let defillered = removeFillerWords ? strippedStandaloneFillerWordsBody(value) : value
+  let rawTrimmed = defillered.trimmingCharacters(in: .whitespacesAndNewlines)
+  let preserveExpressiveEnding = rawTrimmed.last.map(expressiveEndings.contains) ?? false
+  let value = normalizedDeveloperIdentifiers(defillered)
   let structured = paragraphBreaks ? expandedLayoutCommands(value) : value
   let cleaned = normalizedPunctuationSpacing(cleanedTranscript(value))
   guard !cleaned.isEmpty else { return "" }
-  let paragraphs = structured.replacingOccurrences(of: "\r\n", with: "\n")
-    .components(separatedBy: "\n\n")
-    .map { paragraph in
-      paragraph.components(separatedBy: "\n")
-        .map { normalizedPunctuationSpacing(cleanedTranscript($0)) }
-        .joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-    .filter { !$0.isEmpty }
-  if paragraphBreaks, paragraphs.count == 1, let list = formattedExplicitList(paragraphs[0]) {
+  let paragraphs: [String]
+  if structured == value, !structured.utf8.contains(0x0A), !structured.utf8.contains(0x0D) {
+    paragraphs = [cleaned]
+  } else {
+    let normalizedNewlines = structured.utf8.contains(0x0D)
+      ? structured.replacingOccurrences(of: "\r\n", with: "\n")
+      : structured
+    paragraphs = normalizedNewlines
+      .components(separatedBy: "\n\n")
+      .map { paragraph in
+        paragraph.components(separatedBy: "\n")
+          .map { normalizedPunctuationSpacing(cleanedTranscript($0)) }
+          .joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+      }
+      .filter { !$0.isEmpty }
+  }
+  let checkedSingleParagraph = paragraphBreaks && paragraphs.count == 1
+  if checkedSingleParagraph, let list = formattedExplicitList(paragraphs[0]) {
     return normalizedSpokenNumbers(list)
   }
 
   let sections = (paragraphBreaks ? paragraphs : [cleaned]).flatMap(strongParagraphSections)
   let formatted = sections
     .map { section in
-      if paragraphBreaks, let list = formattedExplicitList(section) { return list }
+      if paragraphBreaks,
+         !(checkedSingleParagraph && sections.count == 1),
+         let list = formattedExplicitList(section) {
+        return list
+      }
       return section.components(separatedBy: "\n").map(formatSentenceSequence).joined(separator: "\n")
     }
     .joined(separator: paragraphBreaks && sections.count > 1 ? "\n\n" : "")
   let result = paragraphBreaks ? groupedLongParagraphs(formatted) : formatted
-  return normalizedSpokenNumbers(withoutSingleSentenceTerminalPunctuation(result))
+  return normalizedSpokenNumbers(
+    withoutSingleSentenceTerminalPunctuation(result, preserveExpressiveEnding: preserveExpressiveEnding)
+  )
 }
 
 private let layoutCommandExpression = try! NSRegularExpression(
@@ -82,14 +211,26 @@ private let layoutCommandExpression = try! NSRegularExpression(
 )
 
 private func expandedLayoutCommands(_ text: String) -> String {
+  guard text.contains("段") || text.contains("行") else { return text }
+  let matches = unquotedMatches(layoutCommandExpression, in: text)
+  guard !matches.isEmpty else { return text }
+  let nsText = text as NSString
   var result = text
-  for match in unquotedMatches(layoutCommandExpression, in: text).reversed() {
-    let command = (text as NSString).substring(with: match.range(at: 1))
+  var appliedAny = false
+  for match in matches.reversed() {
+    let command = nsText.substring(with: match.range(at: 1))
+    // Avoid treating natural clause-initial prose like "下一段，是重点" or standalone "换行" as layout breaks.
+    if match.range.location == 0 && (command == "下一段" || command == "换行" || command == "换段") {
+      continue
+    }
     result = (result as NSString).replacingCharacters(
       in: match.range, with: command.hasSuffix("行") ? "\n" : "\n\n"
     )
+    appliedAny = true
   }
-  return result
+  guard appliedAny else { return text }
+  let trimmed = result.trimmingCharacters(in: .whitespacesAndNewlines)
+  return trimmed.isEmpty ? text : result
 }
 
 private let spokenNumberExpression = try! NSRegularExpression(
@@ -99,7 +240,7 @@ private let spokenNumberContextExpression = try! NSRegularExpression(
   pattern: #"(版本号?|端口号?|行号|数值|数字|小数|圆周率|阈值|百分比|等于|设置为|设为|改为|改成|比如说|比如|例如|(?:参数|值|系数|常量)(?:为|是))(?:设置为|设为|改为|改成|为|是)?[\s：:]*$"#
 )
 private let quotedNumberExpression = try! NSRegularExpression(
-  pattern: #"`[^`]*(?:`|$)|"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|“[^”]*(?:”|$)|‘[^’]*(?:’|$)|「[^」]*(?:」|$)"#
+  pattern: #"`[^`]*(?:`|$)|"(?:\\.|[^"\\])*(?:"|$)|(?<![A-Za-z0-9])'(?:\\.|[^'\\])*'(?![A-Za-z0-9])|“[^”]*(?:”|$)|‘[^’]*(?:’|$)|「[^」]*(?:」|$)"#
 )
 private let technicalNumberExpression = try! NSRegularExpression(
   pattern: #"""
@@ -127,52 +268,188 @@ private let developerIdentifierExpression = try! NSRegularExpression(
   options: .allowCommentsAndWhitespace
 )
 
-private func normalizedDeveloperIdentifiers(_ text: String) -> String {
-  var result = text
-  for match in unquotedMatches(developerIdentifierExpression, in: text).reversed() {
-    let isBranch = match.range(at: 1).location != NSNotFound
-    let inferredBranch = isBranch && match.range(at: 2).location == NSNotFound
-    let prefix = (text as NSString).substring(with: match.range(at: isBranch ? 1 : 4))
-    let version = (text as NSString).substring(with: match.range(at: isBranch ? 3 : 5))
-    let spelledDev = prefix.contains { $0.isWhitespace || $0 == "." || $0 == "．" }
-    let standaloneSpokenDev = prefix.lowercased() == "dev"
-      && version.unicodeScalars.contains { $0.properties.isIdeographic }
-      && (text as NSString).replacingCharacters(in: match.range, with: "")
-        .trimmingCharacters(in: listTrimCharacters).isEmpty
-    if inferredBranch && !spelledDev && !standaloneSpokenDev {
-      let suffix = (text as NSString).substring(from: NSMaxRange(match.range))
-      guard suffix.range(of: #"^\h*分支"#, options: .regularExpression) != nil else { continue }
+private let standaloneClauseFillerExpression = try! NSRegularExpression(
+  pattern: #"(?:^|(?<=[，,。.!！？?；;：:\s]))(?:[嗯呃额]+(?:那个)?|那个就是说|就是说|其实的话|然后就是|(?i:um|uh))[，,、\s]+"#
+)
+private let trailingClauseFillerExpression = try! NSRegularExpression(
+  pattern: #"[，,、\s]+[嗯呃额]+(?=[。.!！？?；;]|$)"#
+)
+
+// Conservatively remove standalone hesitation markers ("嗯，", "呃，", "那个就是说，", "um, ") outside quotes
+// without ever blanking an entire short acknowledgement such as "嗯。" or stripping meaningful "那个，" / "唉，".
+func strippedStandaloneFillerWords(_ text: String) -> String {
+  autoreleasepool {
+    strippedStandaloneFillerWordsBody(text)
+  }
+}
+
+private func containsFillerScalar(_ text: String) -> Bool {
+  for scalar in text.unicodeScalars {
+    switch scalar.value {
+    case 0x55EF, 0x5443, 0x989D, // 嗯, 呃, 额
+         0x90A3, 0x5C31, 0x5176, 0x7136, // 那, 就, 其, 然
+         0x55, 0x75: // U, u (um, uh)
+      return true
+    default:
+      continue
     }
-    let raw = version
-      .replacingOccurrences(of: "．", with: "点").replacingOccurrences(of: ".", with: "点")
-      .filter { !$0.isWhitespace }
-    let parts = raw.split(separator: "点", omittingEmptySubsequences: false)
-    let numbers = parts.compactMap(spokenInteger)
-    guard numbers.count == parts.count else { continue }
-    let original = (text as NSString).substring(with: match.range)
-    let spokenBranch = isBranch && original.unicodeScalars.contains { $0.properties.isIdeographic }
-    let name = ["戴夫", "德夫", "迪夫"].contains(prefix) || spelledDev
-      ? "dev" : (inferredBranch || (spokenBranch && prefix == prefix.capitalized) ? prefix.lowercased() : prefix)
-    // Spelled DEV and standalone spoken DEV versions also imply a branch, not arbitrary paths.
-    let replacement = name + (isBranch ? "/" : "") + numbers.joined(separator: ".")
-    result = (result as NSString).replacingCharacters(in: match.range, with: replacement)
+  }
+  return false
+}
+
+private func strippedStandaloneFillerWordsBody(_ text: String) -> String {
+  guard containsFillerScalar(text) else { return text }
+  var result = text
+  for regex in [standaloneClauseFillerExpression, trailingClauseFillerExpression] {
+    for match in unquotedMatches(regex, in: result).reversed() {
+      result = (result as NSString).replacingCharacters(in: match.range, with: "")
+    }
+  }
+  let trimmed = result.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !trimmed.isEmpty,
+        trimmed.contains(where: { !terminalPunctuation.contains($0) && !$0.isWhitespace }) else {
+    return text
   }
   return result
 }
-private let spokenIntegerFormatter: NumberFormatter = {
-  let formatter = NumberFormatter()
-  formatter.locale = Locale(identifier: "zh_CN")
-  formatter.numberStyle = .spellOut
-  return formatter
-}()
+
+private let priorityLevelExpression = try! NSRegularExpression(
+  pattern: #"(?<![A-Za-z0-9_])([Pp])\h*([零〇一二三四五])(?![零〇一二两三四五六七八九十百千万亿点张下个次遍图完好边起直])"#
+)
+
+private func containsDeveloperDotOrDian(_ text: String) -> Bool {
+  for scalar in text.unicodeScalars {
+    switch scalar.value {
+    case 0x2E, 0xFF0E, 0x70B9: // '.', '．', '点'
+      return true
+    default:
+      continue
+    }
+  }
+  return false
+}
+
+private func hasLeadingHorizontalWhitespaceThenBranch(_ text: Substring) -> Bool {
+  var idx = text.startIndex
+  while idx < text.endIndex {
+    let ch = text[idx]
+    if ch.isWhitespace && !ch.isNewline {
+      idx = text.index(after: idx)
+    } else {
+      break
+    }
+  }
+  return text[idx...].hasPrefix("分支")
+}
+
+private func normalizedDeveloperIdentifiers(_ text: String) -> String {
+  var result = text
+  if containsDeveloperDotOrDian(text) {
+    let matches = unquotedMatches(developerIdentifierExpression, in: text)
+    if !matches.isEmpty {
+      let nsText = text as NSString
+      for match in matches.reversed() {
+        let isBranch = match.range(at: 1).location != NSNotFound
+        let inferredBranch = isBranch && match.range(at: 2).location == NSNotFound
+        let prefix = nsText.substring(with: match.range(at: isBranch ? 1 : 4))
+        let version = nsText.substring(with: match.range(at: isBranch ? 3 : 5))
+        let spelledDev = prefix.contains { $0.isWhitespace || $0 == "." || $0 == "．" }
+        let standaloneSpokenDev = prefix.lowercased() == "dev"
+          && version.unicodeScalars.contains { $0.properties.isIdeographic }
+          && nsText.replacingCharacters(in: match.range, with: "")
+            .trimmingCharacters(in: listTrimCharacters).isEmpty
+        if inferredBranch && !spelledDev && !standaloneSpokenDev {
+          guard let matchRange = Range(match.range, in: text),
+                hasLeadingHorizontalWhitespaceThenBranch(text[matchRange.upperBound...]) else { continue }
+        }
+        let raw = version
+          .replacingOccurrences(of: "．", with: "点").replacingOccurrences(of: ".", with: "点")
+          .filter { !$0.isWhitespace }
+        let parts = raw.split(separator: "点", omittingEmptySubsequences: false)
+        let numbers = parts.compactMap(spokenInteger)
+        guard numbers.count == parts.count else { continue }
+        let original = nsText.substring(with: match.range)
+        let hasIdeograph = original.unicodeScalars.contains { $0.properties.isIdeographic }
+        let spokenBranch = isBranch && hasIdeograph
+        let name: String
+        if spokenDevAliases.contains(prefix) || spelledDev {
+          name = "dev"
+        } else if !isBranch && hasIdeograph {
+          // Spoken Chinese versions such as "V二点三点零" normalize to lowercase "v2.3.0"; literal "V2.3.0" stays as-is.
+          name = prefix.lowercased()
+        } else if inferredBranch || (spokenBranch && prefix == prefix.capitalized) {
+          name = prefix.lowercased()
+        } else {
+          name = prefix
+        }
+        // Spelled DEV and standalone spoken DEV versions also imply a branch, not arbitrary paths.
+        let replacement = name + (isBranch ? "/" : "") + numbers.joined(separator: ".")
+        result = (result as NSString).replacingCharacters(in: match.range, with: replacement)
+      }
+    }
+  }
+  if result.utf8.contains(0x50) || result.utf8.contains(0x70) {
+    let priorityMatches = unquotedMatches(priorityLevelExpression, in: result)
+    if !priorityMatches.isEmpty {
+      for match in priorityMatches.reversed() {
+        let digitChar = (result as NSString).substring(with: match.range(at: 2)).first
+        guard let digitChar, let digit = spokenDigits[digitChar] else { continue }
+        result = (result as NSString).replacingCharacters(in: match.range, with: "P" + digit)
+      }
+    }
+  }
+  return result
+}
+
+private final class SpokenIntegerParser: @unchecked Sendable {
+  private let lock = NSLock()
+  private let formatter: NumberFormatter = {
+    let formatter = NumberFormatter()
+    formatter.locale = Locale(identifier: "zh_CN")
+    formatter.numberStyle = .spellOut
+    return formatter
+  }()
+
+  func parse(_ text: Substring) -> String? {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let number = formatter.number(from: String(text)),
+          number.compare(0) != .orderedAscending,
+          number.compare(999_999_999_999_999) != .orderedDescending,
+          let spelling = formatter.string(from: number) else { return nil }
+    let normalized = text.replacingOccurrences(of: "两", with: "二").replacingOccurrences(of: "〇", with: "零")
+    // Reject partial parses and ambiguous shorthand such as 一百二 (Foundation reads it as 102).
+    guard spelling.replacingOccurrences(of: "〇", with: "零") == normalized else { return nil }
+    return number.stringValue
+  }
+}
+
+private let spokenIntegerParser = SpokenIntegerParser()
+
+private func containsSpokenNumberScalar(_ text: String) -> Bool {
+  for scalar in text.unicodeScalars {
+    switch scalar.value {
+    case 0x8D1F, 0x96F6, 0x3007, 0x4E00, 0x4E8C, 0x4E24, 0x4E09, 0x56DB,
+         0x4E94, 0x516D, 0x4E03, 0x516B, 0x4E5D, 0x5341, 0x767E, 0x5343,
+         0x4E07, 0x4EBF, 0x70B9:
+      return true
+    default:
+      continue
+    }
+  }
+  return false
+}
 
 private func normalizedSpokenNumbers(_ text: String) -> String {
+  guard containsSpokenNumberScalar(text) else { return text }
   let fullRange = NSRange(text.startIndex..., in: text)
   let matches = spokenNumberExpression.matches(in: text, range: fullRange)
   guard !matches.isEmpty else { return text }
-  let protected = [quotedNumberExpression, technicalNumberExpression]
-    .flatMap { $0.matches(in: text, range: fullRange).map(\.range) }
-    .sorted { $0.location < $1.location }
+  var protected = technicalNumberExpression.matches(in: text, range: fullRange).map(\.range)
+  if containsQuoteOpener(text) {
+    protected += quotedNumberExpression.matches(in: text, range: fullRange).map(\.range)
+  }
+  protected.sort { $0.location < $1.location }
   var protectedIndex = 0
   var cursor = text.startIndex
   var output = ""
@@ -197,28 +474,35 @@ private func normalizedSpokenNumbers(_ text: String) -> String {
       && !token.contains("点") && !token.contains("负")
       && (spokenNumberBoundary(after.dropFirst().first) || after.hasPrefix("行的") || after.hasPrefix("行报错"))
     let percentage = token.hasPrefix("百分之") || token.hasPrefix("负百分之")
-    guard standalone || lineNumber
+    let statusCode = !token.contains("点") && !token.contains("负") && token.count == 3
+      && token.allSatisfy({ spokenDigits[$0] != nil })
+      && token.first.map(statusCodeInitials.contains) == true
+      && statusCodeSuffixes.contains(where: after.hasPrefix)
+    let durationDecimal = token.contains("点") && context != nil
+      && durationSuffixes.contains(where: after.hasPrefix)
+    guard standalone || lineNumber || statusCode || durationDecimal
       || ((context != nil || percentage) && (spokenNumberBoundary(after.first)
         || after.hasPrefix("的") || after.hasPrefix("这样的"))) else { continue }
-    if (context == nil || ["比如说", "比如", "例如"].contains(contextName ?? "")),
-       ["七七八八", "三三两两", "三三五五"].contains(token) { continue }
-    if token.contains("点"), !version {
+    if (context == nil || exampleContextNames.contains(contextName ?? "")),
+       spokenNumberIdioms.contains(token) { continue }
+    if token.contains("点"), !version, !durationDecimal {
       let previous = before.trimmingCharacters(in: listTrimCharacters)
-      let following = after.prefix(8).trimmingCharacters(in: .whitespacesAndNewlines)
-      if ["上午", "下午", "晚上", "凌晨", "中午", "早上", "早晨", "傍晚"].contains(where: previous.hasSuffix)
-        || ["刻", "分", "秒", "钟", "半"].contains(where: following.hasPrefix) { continue }
+      let following = after.prefix(10).trimmingCharacters(in: listTrimCharacters)
+      if spokenNumberTimePrefixes.contains(where: previous.hasSuffix)
+        || spokenNumberTimeSuffixes.contains(where: following.hasPrefix) { continue }
     }
     guard let number = spokenNumber(token, version: version) else { continue }
     output += text[cursor..<range.lowerBound] + number
     cursor = range.upperBound
   }
+  guard cursor != text.startIndex else { return text }
   output += text[cursor...]
   return output
 }
 
 private func spokenNumberBoundary(_ character: Character?) -> Bool {
   guard let character else { return true }
-  return character.isWhitespace || "，。！？；：、,.!?;:（）".contains(character)
+  return character.isWhitespace || spokenNumberBoundaryChars.contains(character)
 }
 
 private func spokenNumber(_ token: String, version: Bool) -> String? {
@@ -261,20 +545,51 @@ private func spokenInteger(_ text: Substring) -> String? {
     return digits.joined()
   }
   // ponytail: unit-form integers are limited to 15 digits; larger values need exact parser tests.
-  guard text.count <= 48, !text.contains("负"),
-        let number = spokenIntegerFormatter.number(from: String(text)),
-        number.compare(0) != .orderedAscending,
-        number.compare(999_999_999_999_999) != .orderedDescending,
-        let spelling = spokenIntegerFormatter.string(from: number) else { return nil }
-  let normalized = text.replacingOccurrences(of: "两", with: "二").replacingOccurrences(of: "〇", with: "零")
-  // Reject partial parses and ambiguous shorthand such as 一百二 (Foundation reads it as 102).
-  guard spelling.replacingOccurrences(of: "〇", with: "零") == normalized else { return nil }
-  return number.stringValue
+  guard text.count <= 48, !text.contains("负") else { return nil }
+  return spokenIntegerParser.parse(text)
 }
 
-func paragraphFormattingAllowed(appName: String?) -> Bool {
+func paragraphFormattingAllowed(appName: String?, bundleIdentifier: String? = nil) -> Bool {
+  if let bundle = bundleIdentifier?.lowercased(), terminalBundleIdentifiers.contains(bundle) {
+    return false
+  }
   guard let name = appName?.lowercased() else { return true }
-  return !["terminal", "iterm2", "warp", "alacritty", "kitty", "wezterm"].contains(name)
+  return !terminalAppNames.contains(name)
+}
+
+func isCodeEditorApp(appName: String?, bundleIdentifier: String? = nil) -> Bool {
+  if let bundle = bundleIdentifier?.lowercased(), codeEditorBundleIdentifiers.contains(bundle) {
+    return true
+  }
+  guard let name = appName?.lowercased() else { return false }
+  return codeEditorAppNamesSet.contains(name)
+}
+
+func isChatApp(appName: String?, bundleIdentifier: String? = nil) -> Bool {
+  if let bundle = bundleIdentifier?.lowercased(), chatBundleIdentifiers.contains(bundle) {
+    return true
+  }
+  guard let name = appName?.lowercased() else { return false }
+  return chatAppNamesSet.contains(name)
+}
+
+/// Strips stiff trailing period (`。` / `.`) on single-sentence IM chat messages while preserving
+/// expressive punctuation (`？` / `?` / `！` / `!`) and multi-sentence/multi-line formatting.
+func normalizedChatSingleSentencePunctuation(_ text: String) -> String {
+  let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !trimmed.isEmpty,
+        !trimmed.contains("\n"),
+        splitSentences(trimmed).filter({ semanticUnitCount($0) > 0 }).count <= 1 else {
+    return trimmed
+  }
+  guard let last = trimmed.last, last == "。" || last == "." else { return trimmed }
+  if last == "." {
+    if trimmed.hasSuffix("..") { return trimmed }
+    if !isSentenceEnding(in: trimmed, at: trimmed.index(before: trimmed.endIndex)) {
+      return trimmed
+    }
+  }
+  return String(trimmed.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
 private func formattedExplicitList(_ text: String) -> String? {
@@ -283,6 +598,7 @@ private func formattedExplicitList(_ text: String) -> String? {
 }
 
 private func formattedNumberedList(_ text: String) -> String? {
+  guard text.utf8.contains(where: { $0 >= 49 && $0 <= 57 }) else { return nil }
   let matches = numberedListMarkerExpression.matches(in: text, range: NSRange(text.startIndex..., in: text))
   guard matches.count >= 2 else { return nil }
   let labels = matches.compactMap { match -> String? in
@@ -321,11 +637,42 @@ private func formattedNumberedList(_ text: String) -> String? {
   return lines.joined(separator: "\n")
 }
 
+private func canMatchCompactThreeItemListNewlines(_ text: String) -> Bool {
+  guard text.utf8.contains(0x0A) else { return true }
+  var idx = text.startIndex
+  while idx < text.endIndex {
+    if text[idx] == "\n" {
+      var left = idx
+      while left > text.startIndex {
+        let prev = text.index(before: left)
+        if text[prev].isWhitespace { left = prev } else { break }
+      }
+      let leftOK: Bool
+      if left > text.startIndex {
+        let ch = text[text.index(before: left)]
+        leftOK = "有一1二2三3、.．)".contains(ch)
+      } else {
+        leftOK = false
+      }
+      var right = text.index(after: idx)
+      while right < text.endIndex && text[right].isWhitespace {
+        right = text.index(after: right)
+      }
+      let rightOK = right < text.endIndex && "一1三3".contains(text[right])
+      if !leftOK && !rightOK { return false }
+    }
+    idx = text.index(after: idx)
+  }
+  return true
+}
+
 private func formattedCompactThreeItemList(_ text: String) -> String? {
-  guard let match = compactThreeItemListExpression.firstMatch(
-    in: text,
-    range: NSRange(text.startIndex..., in: text)
-  ) else { return nil }
+  guard text.contains("有"), (text.contains("三") || text.contains("3")),
+        canMatchCompactThreeItemListNewlines(text),
+        let match = compactThreeItemListExpression.firstMatch(
+          in: text,
+          range: NSRange(text.startIndex..., in: text)
+        ) else { return nil }
 
   let parts = (1...4).compactMap { index -> String? in
     guard let range = Range(match.range(at: index), in: text) else { return nil }
@@ -335,13 +682,39 @@ private func formattedCompactThreeItemList(_ text: String) -> String? {
   guard parts.count == 4,
         parts.allSatisfy({ !$0.isEmpty }),
         !itemInitials.allSatisfy(measurementUnitInitials.contains) else { return nil }
+  // Guard bare Chinese numeral compounds like "一起/二维/三方" from being sliced into list items.
+  let numeralLabels = ["一", "二", "三"]
+  for (offset, item) in parts.dropFirst().enumerated() {
+    if let firstChar = item.first,
+       let rawRange = Range(match.range(at: offset + 2), in: text),
+       rawRange.lowerBound > text.startIndex,
+       text[text.index(before: rawRange.lowerBound)] == Character(numeralLabels[offset]),
+       bareChineseNumeralCompounds.contains("\(numeralLabels[offset])\(firstChar)") {
+      return nil
+    }
+  }
 
   return parts[0] + "：\n" + parts.dropFirst().enumerated()
     .map { "\($0.offset + 1). \($0.element)" }
     .joined(separator: "\n")
 }
 
+private func containsDeclaredListUnitScalar(_ text: String) -> Bool {
+  for scalar in text.unicodeScalars {
+    switch scalar.value {
+    case 0x79CD, 0x4E2A, 0x9879, 0x70B9, 0x6761, 0x7C7B, 0x4EFD, 0x7EC4, 0x6B65, 0x65B9, 0x6BB5:
+      // 种, 个, 项, 点, 条, 类, 份, 组, 步, 方(面), 段
+      return true
+    default:
+      continue
+    }
+  }
+  return false
+}
+
 private func formattedInlineList(_ text: String) -> String? {
+  guard containsDeclaredListUnitScalar(text),
+        declaredListCount(in: text) != nil else { return nil }
   let fullRange = NSRange(text.startIndex..., in: text)
   let matches = inlineListMarkerExpression.matches(in: text, range: fullRange)
   guard matches.count >= 2,
@@ -360,12 +733,20 @@ private func formattedInlineList(_ text: String) -> String? {
 
   var items: [String] = []
   for (index, match) in matches.enumerated() {
-    guard let markerRange = Range(match.range, in: text) else { return nil }
+    guard let markerRange = Range(match.range, in: text),
+          let numRange = Range(match.range(at: 1), in: text) else { return nil }
     let itemEnd = index + 1 < matches.count
       ? Range(matches[index + 1].range, in: text)!.lowerBound
       : text.endIndex
-    let item = trimmedListItem(String(text[markerRange.upperBound..<itemEnd]))
+    let rawTail = text[markerRange.upperBound..<itemEnd]
+    let item = trimmedListItem(String(rawTail))
     guard !item.isEmpty else { return nil }
+    // If bare Chinese numeral has no delimiter after it, protect common compounds like "一起/二维/三方".
+    if markerRange.upperBound == numRange.upperBound,
+       let firstChar = rawTail.first,
+       bareChineseNumeralCompounds.contains("\(text[numRange])\(firstChar)") {
+      return nil
+    }
     items.append(item)
   }
 
@@ -375,6 +756,7 @@ private func formattedInlineList(_ text: String) -> String? {
 }
 
 private func formattedSpokenList(_ text: String) -> String? {
+  guard text.contains("第") || text.contains("点是") else { return nil }
   let matches = unquotedMatches(spokenListMarkerExpression, in: text)
   guard matches.count >= 2,
         let firstRange = Range(matches[0].range, in: text) else { return nil }
@@ -406,19 +788,35 @@ private func formattedSpokenList(_ text: String) -> String? {
     .joined(separator: "\n")
 }
 
+private func containsQuoteOpener(_ text: String) -> Bool {
+  for scalar in text.unicodeScalars {
+    switch scalar.value {
+    case 0x60, 0x22, 0x27, 0x201C, 0x2018, 0x300C: // `, ", ', “, ‘, 「
+      return true
+    default:
+      continue
+    }
+  }
+  return false
+}
+
 private func unquotedMatches(_ expression: NSRegularExpression, in text: String) -> [NSTextCheckingResult] {
   let range = NSRange(text.startIndex..., in: text)
+  let matches = expression.matches(in: text, range: range)
+  guard !matches.isEmpty, containsQuoteOpener(text) else { return matches }
   let quoted = quotedNumberExpression.matches(in: text, range: range).map(\.range)
-  return expression.matches(in: text, range: range).filter { match in
+  guard !quoted.isEmpty else { return matches }
+  return matches.filter { match in
     !quoted.contains { NSIntersectionRange($0, match.range).length > 0 }
   }
 }
 
 private func declaredListCount(in text: String) -> Int? {
-  guard let match = declaredListCountExpression.firstMatch(
-    in: text,
-    range: NSRange(text.startIndex..., in: text)
-  ), let range = Range(match.range(at: 1), in: text) else { return nil }
+  guard containsDeclaredListUnitScalar(text),
+        let match = declaredListCountExpression.firstMatch(
+          in: text,
+          range: NSRange(text.startIndex..., in: text)
+        ), let range = Range(match.range(at: 1), in: text) else { return nil }
   return numberValue(String(text[range]))
 }
 
@@ -426,8 +824,16 @@ private func numberValue(_ value: String) -> Int? {
   Int(value) ?? chineseNumbers[value]
 }
 
+private func containsAnyWhitespace(_ text: String) -> Bool {
+  for ch in text where ch.isWhitespace {
+    return true
+  }
+  return false
+}
+
 private func normalizedPunctuationSpacing(_ text: String) -> String {
-  punctuationSpacingExpression.stringByReplacingMatches(
+  guard containsAnyWhitespace(text) else { return text }
+  return punctuationSpacingExpression.stringByReplacingMatches(
     in: text,
     range: NSRange(text.startIndex..., in: text),
     withTemplate: "$1"
@@ -435,18 +841,78 @@ private func normalizedPunctuationSpacing(_ text: String) -> String {
 }
 
 private func trimmedListItem(_ value: String) -> String {
-  var result = value.trimmingCharacters(in: listTrimCharacters.subtracting(CharacterSet(charactersIn: ".")))
+  var result = value.trimmingCharacters(in: listItemTrimCharacters)
   while result.last == ".", isSentenceEnding(in: result, at: result.index(before: result.endIndex)) {
     result.removeLast()
   }
   return result.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
+@inline(__always)
+private func isHanScalar(_ scalar: UnicodeScalar) -> Bool {
+  let v = scalar.value
+  if v >= 0x4E00 && v <= 0x9FFF { return true }
+  if v < 0x2E80 { return false }
+  switch v {
+  case 0x3400...0x4DBF, 0x20000...0x2A6DF, 0x2A700...0x2B739, 0x2B740...0x2B81D,
+       0x2B820...0x2CEA1, 0x2CEB0...0x2EBE0, 0x2EBF0...0x2EE5D, 0x30000...0x3134A,
+       0x31350...0x323AF, 0xF900...0xFA6D, 0xFA70...0xFAD9, 0x2F800...0x2FA1D,
+       0x2E80...0x2E99, 0x2E9B...0x2EF3, 0x2F00...0x2FD5, 0x3005, 0x3007,
+       0x3021...0x3029, 0x3038...0x303B, 0x16FE2...0x16FE3, 0x16FF0...0x16FF1:
+    return true
+  default:
+    return false
+  }
+}
+
+@inline(__always)
+private func isASCIIAlnumScalar(_ v: UInt32) -> Bool {
+  (v >= 65 && v <= 90) || (v >= 97 && v <= 122) || (v >= 48 && v <= 57)
+}
+
+@inline(__always)
+private func isSemanticUnitSeparator(_ v: UInt32) -> Bool {
+  v == 46 || v == 95 || v == 47 || v == 45 // . _ / -
+}
+
 private func semanticUnitCount(_ text: String) -> Int {
-  semanticUnitExpression.numberOfMatches(
-    in: text,
-    range: NSRange(text.startIndex..., in: text)
-  )
+  semanticUnitCount(text[...])
+}
+
+private func semanticUnitCount(_ text: Substring) -> Int {
+  let scalars = text.unicodeScalars
+  var count = 0
+  var idx = scalars.startIndex
+  let end = scalars.endIndex
+  while idx < end {
+    let scalar = scalars[idx]
+    let v = scalar.value
+    if isASCIIAlnumScalar(v) {
+      count += 1
+      idx = scalars.index(after: idx)
+      while idx < end {
+        let cur = scalars[idx].value
+        if isASCIIAlnumScalar(cur) {
+          idx = scalars.index(after: idx)
+        } else if isSemanticUnitSeparator(cur) {
+          let next = scalars.index(after: idx)
+          if next < end && isASCIIAlnumScalar(scalars[next].value) {
+            idx = scalars.index(after: next)
+          } else {
+            break
+          }
+        } else {
+          break
+        }
+      }
+    } else if isHanScalar(scalar) {
+      count += 1
+      idx = scalars.index(after: idx)
+    } else {
+      idx = scalars.index(after: idx)
+    }
+  }
+  return count
 }
 
 private func strongParagraphSections(_ text: String) -> [String] {
@@ -461,27 +927,62 @@ private func strongParagraphSections(_ text: String) -> [String] {
   return sections
 }
 
+private func containsParagraphCueStarter(_ text: String) -> Bool {
+  for scalar in text.unicodeScalars {
+    switch scalar.value {
+    case 0x540E, 0x53E6, 0x63A5, 0x6700: // 后, 另, 接, 最
+      return true
+    default:
+      continue
+    }
+  }
+  return false
+}
+
 private func firstValidParagraphCue(in text: String) -> Range<String.Index>? {
+  guard containsParagraphCueStarter(text) else { return nil }
   var searchStart = text.startIndex
-  let quoted = quotedNumberExpression.matches(in: text, range: NSRange(text.startIndex..., in: text))
+  var quoted: [NSRange]?
 
   while searchStart < text.endIndex {
-    let candidates = paragraphCues.compactMap {
-      text.range(of: $0, range: searchStart..<text.endIndex)
+    var bestRange: Range<String.Index>?
+    var bestLen = 0
+    for cue in paragraphCues {
+      guard let range = text.range(of: cue, range: searchStart..<text.endIndex) else { continue }
+      let len = cue.count
+      if let current = bestRange {
+        if range.lowerBound < current.lowerBound || (range.lowerBound == current.lowerBound && len > bestLen) {
+          bestRange = range
+          bestLen = len
+        }
+      } else {
+        bestRange = range
+        bestLen = len
+      }
     }
-    guard let range = candidates.min(by: {
-      $0.lowerBound < $1.lowerBound
-        || ($0.lowerBound == $1.lowerBound
-          && text.distance(from: $0.lowerBound, to: $0.upperBound)
-            > text.distance(from: $1.lowerBound, to: $1.upperBound))
-    }) else { return nil }
+    guard let range = bestRange else { return nil }
 
-    let before = String(text[..<range.lowerBound])
-    let after = String(text[range.lowerBound...])
-    let boundary = before.last.map { $0.isWhitespace || "。！？.!?；;".contains($0) } ?? false
-    let isQuoted = quoted.contains { NSIntersectionRange($0.range, NSRange(range, in: text)).length > 0 }
-    if boundary, !isQuoted, semanticUnitCount(before) >= 8, semanticUnitCount(after) >= 8 {
-      return range
+    let before = text[..<range.lowerBound]
+    let after = text[range.lowerBound...]
+    let boundary = before.last.map { $0.isWhitespace || cueBoundaryChars.contains($0) } ?? false
+    if boundary, semanticUnitCount(before) >= 8, semanticUnitCount(after) >= 8 {
+      let quotedRanges: [NSRange]
+      if let existing = quoted {
+        quotedRanges = existing
+      } else if containsQuoteOpener(text) {
+        let computed = quotedNumberExpression.matches(in: text, range: NSRange(text.startIndex..., in: text)).map(\.range)
+        quoted = computed
+        quotedRanges = computed
+      } else {
+        quoted = []
+        quotedRanges = []
+      }
+      let isQuoted = !quotedRanges.isEmpty && quotedRanges.contains {
+        NSIntersectionRange($0, NSRange(range, in: text)).length > 0
+      }
+      if !isQuoted {
+        return range
+      }
     }
     searchStart = range.upperBound
   }
@@ -490,11 +991,18 @@ private func firstValidParagraphCue(in text: String) -> Range<String.Index>? {
 
 private func formatSentenceSequence(_ value: String) -> String {
   var text = cleanedTranscript(value)
-  text = connectorExpression.stringByReplacingMatches(
-    in: text,
-    range: NSRange(text.startIndex..., in: text),
-    withTemplate: "，$1"
-  )
+  if containsAnyWhitespace(text) {
+    let matches = unquotedMatches(connectorExpression, in: text)
+    if !matches.isEmpty {
+      let nsText = text as NSString
+      var updated = text
+      for match in matches.reversed() {
+        let connector = nsText.substring(with: match.range(at: 1))
+        updated = (updated as NSString).replacingCharacters(in: match.range, with: "，\(connector)")
+      }
+      text = updated
+    }
+  }
   text = addLeadingCueComma(text)
   return addTerminalPunctuation(text)
 }
@@ -518,7 +1026,6 @@ private func addTerminalPunctuation(_ text: String) -> String {
   }
 
   let base = "，,、".contains(last) ? String(text.dropLast()) : text
-  let questionCues = ["吗", "么", "呢", "为什么", "怎么样", "怎么办", "是什么", "有什么区别", "有什么不同"]
   if questionCues.contains(where: { base.hasSuffix($0) }) {
     return base + "？"
   }
@@ -585,11 +1092,13 @@ private func splitSentences(_ text: String) -> [String] {
 
 private func isSentenceEnding(in text: String, at index: String.Index) -> Bool {
   guard sentenceEndings.contains(text[index]) else { return false }
-  guard text[index] == "." else { return true }
+  let ch = text[index]
+  guard ch == "." || ch == "?" else { return true }
   let next = text.index(after: index)
   if next < text.endIndex, !text[next].isWhitespace, !sentenceEndings.contains(text[next]) {
     return false
   }
+  if ch == "?" { return true }
   let tokenStart = text[..<index].lastIndex(where: \.isWhitespace)
     .map { text.index(after: $0) } ?? text.startIndex
   let token = text[tokenStart...index]
@@ -597,11 +1106,90 @@ private func isSentenceEnding(in text: String, at index: String.Index) -> Bool {
     && !token.hasSuffix("\\.") && !token.hasSuffix("\\..")
 }
 
-private func withoutSingleSentenceTerminalPunctuation(_ text: String) -> String {
+private let cjkSpacingProtectedPathExpression = try! NSRegularExpression(
+  pattern: #"https?://[^\s，。！？；：、,！]+|(?:[A-Za-z]:\\|\.\.?/|/|[A-Za-z0-9._-]+[/\\])[A-Za-z0-9._\-/\\\p{Han}?=&%#:+]+"#
+)
+
+/// Inserts natural Pangu-style spacing between CJK ideographs and ASCII letters/digits/percent
+/// while strictly protecting fenced code blocks, quoted spans, URLs, and paths/branches with embedded CJK segments.
+func formattedCJKSpacing(_ text: String) -> String {
+  guard !text.isEmpty, !text.contains("```") else { return text }
+  var hasHan = false
+  var hasASCIIAlnum = false
+  for scalar in text.unicodeScalars {
+    if !hasHan && isHanScalar(scalar) { hasHan = true }
+    else if !hasASCIIAlnum && isASCIIAlnumScalar(scalar.value) { hasASCIIAlnum = true }
+    if hasHan && hasASCIIAlnum { break }
+  }
+  guard hasHan && hasASCIIAlnum else { return text }
+
+  var protected: [Range<String.Index>] = []
+  let fullNSRange = NSRange(text.startIndex..., in: text)
+  if containsQuoteOpener(text) {
+    for match in quotedNumberExpression.matches(in: text, range: fullNSRange) {
+      if let r = Range(match.range, in: text) { protected.append(r) }
+    }
+  }
+  if text.utf8.contains(0x2F) || text.utf8.contains(0x5C) { // '/' or '\'
+    for match in cjkSpacingProtectedPathExpression.matches(in: text, range: fullNSRange) {
+      guard let rawRange = Range(match.range, in: text) else { continue }
+      let slice = text[rawRange]
+      // Trim trailing Chinese prose immediately following an ASCII extension (e.g. "src/main.swift和")
+      // OR an ASCII slash token (e.g. "CI/CD流程", "A/B测试", "feature/login分支"), while preserving
+      // URLs ("https://.../s?q=中文123") and genuine CJK-named path segments ("docs/中文", "docs/中文/README.md").
+      var end = rawRange.upperBound
+      if !slice.contains("://") && !slice.contains("?"),
+         let lastDotOrSlash = slice.lastIndex(where: { $0 == "." || $0 == "/" || $0 == "\\" }) {
+        let tail = slice[slice.index(after: lastDotOrSlash)...]
+        if let firstASCII = tail.first, firstASCII.isASCII,
+           let firstHan = tail.firstIndex(where: { $0.unicodeScalars.contains(where: isHanScalar) }) {
+          end = firstHan
+        }
+      }
+      if rawRange.lowerBound < end {
+        protected.append(rawRange.lowerBound..<end)
+      }
+    }
+  }
+
+  func isProtectedBoundary(_ idx: String.Index) -> Bool {
+    protected.contains { idx > $0.lowerBound && idx < $0.upperBound }
+  }
+
+  var output = ""
+  output.reserveCapacity(text.count + 8)
+  var prevPrevChar: Character?
+  var prevChar: Character?
+  var index = text.startIndex
+  while index < text.endIndex {
+    let ch = text[index]
+    if let prev = prevChar, !isProtectedBoundary(index),
+       let prevScalar = prev.unicodeScalars.last,
+       let curScalar = ch.unicodeScalars.first {
+      let hanToLatin = isHanScalar(prevScalar) && isASCIIAlnumScalar(curScalar.value)
+      let isCPlusPlusOrCSharp = (prev == "+" && prevPrevChar == "+") || (prev == "#" && (prevPrevChar == "C" || prevPrevChar == "c"))
+      let latinToHan = (isASCIIAlnumScalar(prevScalar.value) || prev == "%" || isCPlusPlusOrCSharp) && isHanScalar(curScalar)
+      if hanToLatin || latinToHan {
+        output.append(" ")
+      }
+    }
+    output.append(ch)
+    prevPrevChar = prevChar
+    prevChar = ch
+    index = text.index(after: index)
+  }
+  return output
+}
+
+private func withoutSingleSentenceTerminalPunctuation(
+  _ text: String,
+  preserveExpressiveEnding: Bool = false
+) -> String {
   guard !text.contains("\n\n"),
         splitSentences(text).filter({ semanticUnitCount($0) > 0 }).count <= 1 else { return text }
+  let stripSet = preserveExpressiveEnding ? strippableSingleSentencePunctuation : terminalPunctuation
   var result = text
-  while let last = result.last, terminalPunctuation.contains(last) {
+  while let last = result.last, stripSet.contains(last) {
     if last == ".", !isSentenceEnding(in: result, at: result.index(before: result.endIndex)) { break }
     result.removeLast()
   }

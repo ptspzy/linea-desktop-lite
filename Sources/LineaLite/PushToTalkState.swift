@@ -95,11 +95,28 @@ func modifierKeyPressed(
 
 struct PushToTalkState {
   private(set) var isPressed = false
+  private(set) var chordCancelled = false
 
   mutating func transition(to pressed: Bool) -> PushToTalkTransition? {
     guard pressed != isPressed else { return nil }
     isPressed = pressed
-    return pressed ? .pressed : .released
+    if pressed {
+      chordCancelled = false
+      return .pressed
+    }
+    if chordCancelled {
+      chordCancelled = false
+      return nil
+    }
+    return .released
+  }
+
+  /// Marks an active modifier hold as part of a keyboard chord (e.g. Right Option + Left Arrow)
+  /// so releasing the modifier does not latch recording. Returns `true` if a live hold was cancelled.
+  mutating func cancelActiveHoldForChord() -> Bool {
+    guard isPressed, !chordCancelled else { return false }
+    chordCancelled = true
+    return true
   }
 }
 

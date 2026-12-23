@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGET="${1:-macos-arm64}"
-CRISPASR_COMMIT="5c3e1ffa7fc18a241d0861f7b8b9c3bd436df2f8"
+CRISPASR_COMMIT="e159d1842a951251740d3b1f33d8cde98d436c50"
 CRISPASR_REPOSITORY="https://github.com/CrispStrobe/CrispASR.git"
 MACOS_DEPLOYMENT_TARGET="13.0"
 SOURCE_DIR="${CRISPASR_SOURCE_DIR:-$ROOT/.runtime/source/CrispASR}"
@@ -40,6 +40,18 @@ if [[ "$(git -C "$SOURCE_DIR" rev-parse HEAD)" != "$CRISPASR_COMMIT" ]]; then
 fi
 git -C "$SOURCE_DIR" submodule update --init --recursive --depth 1
 
+PATCH_DIR="$ROOT/scripts/patches"
+if [[ -d "$PATCH_DIR" ]]; then
+  for patch in "$PATCH_DIR"/*.patch; do
+    [[ -f "$patch" ]] || continue
+    if git -C "$SOURCE_DIR" apply --reverse --check "$patch" >/dev/null 2>&1; then
+      continue
+    fi
+    git -C "$SOURCE_DIR" apply --check "$patch"
+    git -C "$SOURCE_DIR" apply "$patch"
+  done
+fi
+
 CMAKE_ARGS=(
   "-DCMAKE_BUILD_TYPE=Release"
   "-DCMAKE_OSX_ARCHITECTURES=$CMAKE_ARCH"
@@ -55,15 +67,22 @@ CMAKE_ARGS=(
   "-DGGML_METAL=$METAL"
   "-DGGML_NATIVE=OFF"
   "-DGGML_OPENMP=OFF"
+  "-DCMAKE_IGNORE_PATH=/opt/homebrew;/opt/homebrew/lib;/opt/homebrew/include;/usr/local/lib;/usr/local/include"
+  "-DLAME_LIBRARY=NOTFOUND"
+  "-DLAME_INCLUDE_DIR=NOTFOUND"
+  "-DOPUS_LIBRARY=NOTFOUND"
+  "-DOPUS_INCLUDE_DIR=NOTFOUND"
 )
 if [[ "$TARGET" == "macos-x86_64" ]]; then
+  # Keep the x86_64 slice portable across Rosetta 2 and all macOS 13+ Intel CPUs;
+  # Apple Accelerate still dispatches AVX/AVX2 dynamically inside BLAS.
   CMAKE_ARGS+=(
     "-DGGML_SSE42=ON"
-    "-DGGML_AVX=ON"
-    "-DGGML_AVX2=ON"
-    "-DGGML_BMI2=ON"
-    "-DGGML_FMA=ON"
-    "-DGGML_F16C=ON"
+    "-DGGML_AVX=OFF"
+    "-DGGML_AVX2=OFF"
+    "-DGGML_BMI2=OFF"
+    "-DGGML_FMA=OFF"
+    "-DGGML_F16C=OFF"
   )
 fi
 

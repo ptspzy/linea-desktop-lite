@@ -17,10 +17,10 @@ X86_QWEN_ASR_BIN ?= .runtime/macos-x86_64/qwen-asr
 ARM_APP_BIN := $(BUILD_DIR)/$(APP_NAME)-arm64
 X86_APP_BIN := $(BUILD_DIR)/$(APP_NAME)-x86_64
 SOURCES := $(wildcard Sources/LineaLite/*.swift)
-COVERAGE_SOURCES := $(filter-out Sources/LineaLite/main.swift Sources/LineaLite/CaptureHUD.swift Sources/LineaLite/HistoryMenuView.swift,$(SOURCES))
+COVERAGE_SOURCES := $(filter-out Sources/LineaLite/main.swift Sources/LineaLite/CaptureHUD.swift Sources/LineaLite/HistoryMenuView.swift Sources/LineaLite/DashboardViewModel.swift Sources/LineaLite/MainDashboardWindow.swift Sources/LineaLite/LineaGlassTheme.swift Sources/LineaLite/CaptureAndInsightsViews.swift Sources/LineaLite/EngineAndSettingsViews.swift,$(SOURCES))
 TEST_SOURCES := $(COVERAGE_SOURCES) $(wildcard Tests/*.swift)
 
-.PHONY: build build-universal compile-check coverage lint run test ui-test-build test-menu test-hud test-quality test-quality-corpus test-quality-x86 smoke verify package release runtime-arm64 runtime-x86_64 runtimes clean
+.PHONY: build build-universal compile-check coverage lint run test ui-test-build test-menu test-hud test-capture test-capture-e2e test-quality test-quality-sensevoice test-quality-whisper test-quality-1.7b test-quality-gates test-quality-gates-1.7b test-quality-corpus test-quality-x86 smoke check verify package release runtime-arm64 runtime-x86_64 runtimes clean
 
 build:
 	test -x "$(QWEN_ASR_BIN)"
@@ -29,7 +29,7 @@ build:
 	cp Info.plist "$(APP_DIR)/Contents/Info.plist"
 	cp "$(QWEN_ASR_BIN)" "$(APP_DIR)/Contents/Resources/bin/qwen-asr"
 	cp -R Resources/. "$(APP_DIR)/Contents/Resources/"
-	xcrun swiftc $(SWIFT_FLAGS) -target $(NATIVE_ARCH)-apple-macosx$(MACOS_DEPLOYMENT_TARGET) -framework AppKit -framework ApplicationServices -framework AVFoundation $(SOURCES) -o "$(BIN)"
+	xcrun swiftc $(SWIFT_FLAGS) -target $(NATIVE_ARCH)-apple-macosx$(MACOS_DEPLOYMENT_TARGET) -framework AppKit -framework SwiftUI -framework ApplicationServices -framework AVFoundation -framework CoreAudio -framework Security -framework ServiceManagement $(SOURCES) -o "$(BIN)"
 	@if security find-identity -v -p codesigning | /usr/bin/grep -Fq '"$(SIGN_IDENTITY)"'; then \
 		codesign --force $(SIGN_FLAGS) --sign "$(SIGN_IDENTITY)" "$(APP_DIR)/Contents/Resources/bin/qwen-asr"; \
 		codesign --force $(SIGN_FLAGS) --sign "$(SIGN_IDENTITY)" --identifier "$(BUNDLE_ID)" --entitlements Entitlements.plist "$(APP_DIR)"; \
@@ -50,8 +50,8 @@ build-universal:
 	cp Info.plist "$(APP_DIR)/Contents/Info.plist"
 	lipo -create "$(ARM_QWEN_ASR_BIN)" "$(X86_QWEN_ASR_BIN)" -output "$(APP_DIR)/Contents/Resources/bin/qwen-asr"
 	cp -R Resources/. "$(APP_DIR)/Contents/Resources/"
-	xcrun swiftc $(SWIFT_FLAGS) -target arm64-apple-macosx$(MACOS_DEPLOYMENT_TARGET) -framework AppKit -framework ApplicationServices -framework AVFoundation $(SOURCES) -o "$(ARM_APP_BIN)"
-	xcrun swiftc $(SWIFT_FLAGS) -target x86_64-apple-macosx$(MACOS_DEPLOYMENT_TARGET) -framework AppKit -framework ApplicationServices -framework AVFoundation $(SOURCES) -o "$(X86_APP_BIN)"
+	xcrun swiftc $(SWIFT_FLAGS) -target arm64-apple-macosx$(MACOS_DEPLOYMENT_TARGET) -framework AppKit -framework SwiftUI -framework ApplicationServices -framework AVFoundation -framework CoreAudio -framework Security -framework ServiceManagement $(SOURCES) -o "$(ARM_APP_BIN)"
+	xcrun swiftc $(SWIFT_FLAGS) -target x86_64-apple-macosx$(MACOS_DEPLOYMENT_TARGET) -framework AppKit -framework SwiftUI -framework ApplicationServices -framework AVFoundation -framework CoreAudio -framework Security -framework ServiceManagement $(SOURCES) -o "$(X86_APP_BIN)"
 	lipo -create "$(ARM_APP_BIN)" "$(X86_APP_BIN)" -output "$(BIN)"
 	@if security find-identity -v -p codesigning | /usr/bin/grep -Fq '"$(SIGN_IDENTITY)"'; then \
 		codesign --force $(SIGN_FLAGS) --sign "$(SIGN_IDENTITY)" "$(APP_DIR)/Contents/Resources/bin/qwen-asr"; \
@@ -85,23 +85,61 @@ test-hud:
 
 compile-check:
 	mkdir -p "$(BUILD_DIR)"
-	xcrun swiftc $(SWIFT_FLAGS) -target $(NATIVE_ARCH)-apple-macosx$(MACOS_DEPLOYMENT_TARGET) -framework AppKit -framework ApplicationServices -framework AVFoundation $(SOURCES) -o "$(BUILD_DIR)/compile-check"
+	xcrun swiftc $(SWIFT_FLAGS) -target $(NATIVE_ARCH)-apple-macosx$(MACOS_DEPLOYMENT_TARGET) -framework AppKit -framework SwiftUI -framework ApplicationServices -framework AVFoundation -framework CoreAudio -framework Security -framework ServiceManagement $(SOURCES) -o "$(BUILD_DIR)/compile-check"
 
 package: test build-universal
-	test -z "$$(find "$(APP_DIR)" -type f -name '*.gguf' -print -quit)"
+	test -z "$$(find "$(APP_DIR)" -type f \( -name '*.gguf' -o -name '*.bin' \) -print -quit)"
 	rm -rf "$(PACKAGE_DIR)" "$(DMG)"
 	mkdir -p "$(PACKAGE_DIR)"
 	ditto "$(APP_DIR)" "$(PACKAGE_DIR)/$(APP_NAME).app"
 	ln -s /Applications "$(PACKAGE_DIR)/Applications"
 	hdiutil create -quiet -volname "$(APP_NAME)" -srcfolder "$(PACKAGE_DIR)" -format UDZO "$(DMG)"
+	@if security find-identity -v -p codesigning | /usr/bin/grep -Fq '"$(SIGN_IDENTITY)"'; then \
+		case "$(SIGN_IDENTITY)" in \
+			"Developer ID Application:"*) codesign --force --timestamp --sign "$(SIGN_IDENTITY)" "$(DMG)" ;; \
+			*) codesign --force --sign "$(SIGN_IDENTITY)" "$(DMG)" ;; \
+		esac; \
+		codesign --verify --strict --verbose=2 "$(DMG)"; \
+	fi
 	hdiutil verify "$(DMG)"
 	@echo "$(DMG)"
 
 smoke:
 	./scripts/smoke-app.sh "$(APP_DIR)"
 
+test-capture:
+	./scripts/test-live-capture.sh
+
+test-capture-e2e:
+	./scripts/test-capture-e2e.sh "$(APP_DIR)"
+
+check:
+	$(MAKE) lint
+	$(MAKE) coverage
+	$(MAKE) test-menu
+	$(MAKE) test-hud
+	$(MAKE) test-capture
+	$(MAKE) build
+	$(MAKE) smoke
+	$(MAKE) test-capture-e2e
+
 test-quality:
 	./scripts/test-real-model.sh "$(APP_DIR)"
+
+test-quality-sensevoice:
+	LINEA_MODEL_PROFILE=sensevoice-small ./scripts/test-real-model.sh "$(APP_DIR)"
+
+test-quality-whisper:
+	LINEA_MODEL_PROFILE=whisper-large-v3-turbo ./scripts/test-real-model.sh "$(APP_DIR)"
+
+test-quality-1.7b:
+	LINEA_MODEL_PROFILE=qwen3-asr-1.7b ./scripts/test-real-model.sh "$(APP_DIR)"
+
+test-quality-gates:
+	LINEA_QUALITY_MANIFEST=Tests/Fixtures/model-upgrade-gates.jsonl ./scripts/test-real-model.sh "$(APP_DIR)"
+
+test-quality-gates-1.7b:
+	LINEA_MODEL_PROFILE=qwen3-asr-1.7b LINEA_QUALITY_MANIFEST=Tests/Fixtures/model-upgrade-gates.jsonl ./scripts/test-real-model.sh "$(APP_DIR)"
 
 test-quality-corpus:
 	@if test -f "$(HOME)/Library/Application Support/local-voice-dictation-stable/benchmarks/human-reference.jsonl"; then \
@@ -119,9 +157,12 @@ verify:
 	$(MAKE) coverage
 	$(MAKE) test-menu
 	$(MAKE) test-hud
+	$(MAKE) test-capture
 	$(MAKE) package
 	$(MAKE) smoke
+	$(MAKE) test-capture-e2e
 	$(MAKE) test-quality
+	$(MAKE) test-quality-gates
 	$(MAKE) test-quality-corpus
 	$(MAKE) test-quality-x86
 
@@ -134,9 +175,12 @@ release:
 	$(MAKE) coverage
 	$(MAKE) test-menu
 	$(MAKE) test-hud
+	$(MAKE) test-capture
 	$(MAKE) package SIGN_IDENTITY="$(SIGN_IDENTITY)" SIGN_FLAGS="--options runtime --timestamp"
 	$(MAKE) smoke
+	$(MAKE) test-capture-e2e
 	$(MAKE) test-quality
+	$(MAKE) test-quality-gates
 	$(MAKE) test-quality-x86
 	NOTARY_PROFILE="$(NOTARY_PROFILE)" ./scripts/notarize.sh "$(DMG)"
 
@@ -150,7 +194,7 @@ runtimes: runtime-arm64 runtime-x86_64
 
 test:
 	mkdir -p "$(BUILD_DIR)"
-	xcrun swiftc $(SWIFT_FLAGS) -framework AppKit -framework AVFoundation $(TEST_SOURCES) -o "$(BUILD_DIR)/tests"
+	xcrun swiftc $(SWIFT_FLAGS) -framework AppKit -framework AVFoundation -framework CoreAudio -framework Security $(TEST_SOURCES) -o "$(BUILD_DIR)/tests"
 	"$(BUILD_DIR)/tests"
 
 lint:
@@ -160,7 +204,7 @@ lint:
 coverage:
 	rm -rf "$(BUILD_DIR)/coverage"
 	mkdir -p "$(BUILD_DIR)/coverage"
-	xcrun swiftc $(SWIFT_FLAGS) -profile-generate -profile-coverage-mapping -framework AppKit -framework AVFoundation $(TEST_SOURCES) -o "$(BUILD_DIR)/coverage/tests"
+	xcrun swiftc $(SWIFT_FLAGS) -profile-generate -profile-coverage-mapping -framework AppKit -framework AVFoundation -framework CoreAudio -framework Security $(TEST_SOURCES) -o "$(BUILD_DIR)/coverage/tests"
 	LLVM_PROFILE_FILE="$(BUILD_DIR)/coverage/default.profraw" "$(BUILD_DIR)/coverage/tests"
 	xcrun llvm-profdata merge -sparse "$(BUILD_DIR)/coverage/default.profraw" -o "$(BUILD_DIR)/coverage/default.profdata"
 	xcrun llvm-cov report "$(BUILD_DIR)/coverage/tests" -instr-profile="$(BUILD_DIR)/coverage/default.profdata" $(COVERAGE_SOURCES) | tee "$(BUILD_DIR)/coverage/report.txt"

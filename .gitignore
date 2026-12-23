@@ -2,3 +2,6 @@
 build/
 .runtime/
 *.log
+*.gguf
+*.bin
+Resources/team-config.json

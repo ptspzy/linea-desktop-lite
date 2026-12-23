@@ -48,6 +48,9 @@ func runTextRegressionTests() throws {
     ("release/一点十点零", "release/1.10.0"),
     ("hotfix／2点零点一", "hotfix/2.0.1"),
     ("版本 v一点二点三", "版本 v1.2.3"),
+    ("版本号升到V二点三点零", "版本号升到v2.3.0"),
+    ("V2.3.0保持不变", "V2.3.0保持不变"),
+    ("像P零、P一、P二、P三、P四问题", "像P0、P1、P2、P3、P4问题"),
     ("DEV/1.1，src/一.swift，dev/一.txt", "DEV/1.1，src/一.swift，dev/一.txt"),
     ("戴夫今天发布一点东西", "戴夫今天发布一点东西"),
     ("`dev/一点一`", "`dev/一点一`"),
@@ -114,7 +117,19 @@ func runTextRegressionTests() throws {
     ("这个 API uses MLX and Swift 处理一个 request。", "这个 API uses MLX and Swift 处理一个 request"),
     ("This is one English sentence with enough words to trigger the existing punctuation threshold.",
      "This is one English sentence with enough words to trigger the existing punctuation threshold"),
-    ("Ready?!", "Ready"),
+    ("Ready?!", "Ready?!"),
+    ("为什么这个接口会超时呢？", "为什么这个接口会超时呢？"),
+    ("太好了！", "太好了！"),
+    ("第一周写代码，第二周测试。", "第一周写代码，第二周测试"),
+    ("第一行报错，第二行正常。", "第1行报错，第二行正常"),
+    ("第一页报错，第二页正常。", "第一页报错，第二页正常"),
+    ("第一种方案，第二种方案。", "第一种方案，第二种方案"),
+    ("今天有三个任务：一起开会，二维码修复，三方对接。", "今天有三个任务：一起开会，二维码修复，三方对接"),
+    ("帮我P一张图然后P一下背景。", "帮我P一张图然后P一下背景"),
+    ("我们，三点零五，出发。", "我们，三点零五，出发"),
+    ("今晚，八点一五，见。", "今晚，八点一五，见"),
+    ("下一段，是重点。", "下一段，是重点"),
+    ("换行", "换行"),
     ("First sentence. Second sentence.", "First sentence. Second sentence."),
     ("这个这个功能要慢慢检查，真的真的有用。", "这个这个功能要慢慢检查，真的真的有用"),
     ("We had had enough and that that clause is valid.", "We had had enough and that that clause is valid"),
@@ -166,9 +181,45 @@ func runTextRegressionTests() throws {
     ("数值为三点一四。\n\n端口八零八零。", "数值为3.14。\n\n端口8080。"),
     ("检查 src/一.swift，端口八零八零", "检查 src/一.swift，端口8080"),
     ("三点一，三点二", "3.1，3.2"),
+    ("接口返回五零二错误", "接口返回502错误"),
+    ("返回四零四报错和五零零状态码", "返回404报错和500状态码"),
+    ("把超时时间改成零点五秒", "把超时时间改成0.5秒"),
+    ("把延迟设为一点五毫秒", "把延迟设为1.5毫秒"),
   ]
   for (input, expected) in numberCases {
     expectTextRegression(formattedTranscript(input), expected)
+  }
+  let fillerCases: [(String, String)] = [
+    ("嗯，不一定是按照这个方案。", "不一定是按照这个方案"),
+    ("这里有三，呃，需要创建三个文件。", "这里有三，需要创建三个文件"),
+    ("需要按照，嗯，当前已有的规范去实现。", "需要按照，当前已有的规范去实现"),
+    ("那个就是说，我们先把登录问题修掉。", "我们先把登录问题修掉"),
+    ("其实的话，这个接口还是比较稳定的。", "这个接口还是比较稳定的"),
+    ("那个，是谁写的？", "那个，是谁写的？"),
+    ("唉，太难了。", "唉，太难了"),
+    ("Um, let's fix this bug.", "let's fix this bug"),
+    ("这个方案可行，嗯。", "这个方案可行"),
+    ("这个方案可行，嗯", "这个方案可行"),
+    ("嗯。", "嗯"),
+    ("请保留“嗯，好的”原话。", "请保留“嗯，好的”原话"),
+    ("```swift\n// 嗯，保留注释\n```", "```swift\n// 嗯，保留注释\n```"),
+  ]
+  for (input, expected) in fillerCases {
+    expectTextRegression(formattedTranscript(input, removeFillerWords: true), expected)
+  }
+  expectTextRegression(formattedTranscript("这里有三，呃，需要创建三个文件。", removeFillerWords: false), "这里有三，呃，需要创建三个文件")
+  let spacingCases: [(String, String)] = [
+    ("把Swift代码和TypeScript接口升到v2.3.0，超时0.5秒。", "把 Swift 代码和 TypeScript 接口升到 v2.3.0，超时 0.5 秒"),
+    ("成功率99.5%的请求", "成功率 99.5% 的请求"),
+    ("检查src/一.swift和foo_一二变量", "检查 src/一.swift 和 foo_一二变量"),
+    ("检查src/a一b.swift和foo_bar变量", "检查 src/a一b.swift 和 foo_bar 变量"),
+    ("It's a bug，把端口改成八零八零，修一下Swift代码。", "It's a bug，把端口改成 8080，修一下 Swift 代码"),
+    ("在feature/优化1 分支和https://example.com/s?q=中文123 检查C++语言和C#开发", "在 feature/优化1 分支和 https://example.com/s?q=中文123 检查 C++ 语言和 C# 开发"),
+    ("请保留“把Swift写好”原话。", "请保留“把Swift写好”原话"),
+    ("```swift\nlet 值 = 1\n```", "```swift\nlet 值 = 1\n```"),
+  ]
+  for (input, expected) in spacingCases {
+    expectTextRegression(formattedTranscript(input, cjkLatinSpacing: true), expected)
   }
   let unchangedNumbers = [
     "一点问题", "有一点问题", "三点要求", "第一点", "第一点是延迟", "统一处理", "一心一意",
@@ -310,10 +361,174 @@ func runTextRegressionTests() throws {
   precondition(terms.isSuperset(of: ["workspace", "@linea/desktop", "swift-argument-parser", "linea/backend", "symfony/console", "phpunit/phpunit", "CER"]))
   precondition(!terms.contains("php") && !terms.contains("ext-json"))
   expectTextRegression(applyWorkspaceVocabulary(to: "Tablas", entries: workspaceEntries), "Typeless")
+  let updatedWorkspace = try saveWorkspaceVocabularyCorrection(
+    alias: "BadParser", canonical: "GoodParser", in: workspaceURL
+  )
+  expectTextRegression(applyWorkspaceVocabulary(to: "BadParser and CER", entries: updatedWorkspace), "GoodParser and CER")
+  let updatedManifest = try Data(contentsOf: workspaceURL.appendingPathComponent(".linea-vocabulary.json"))
+  let updatedTerms = try JSONSerialization.jsonObject(with: updatedManifest) as! [String: Any]
+  let manifestTerms = updatedTerms["terms"] as! [[String: Any]]
+  precondition(manifestTerms.contains { $0["canonical"] as? String == "Typeless" && ($0["aliases"] as? [String]) == ["Tablas"] })
+  precondition(manifestTerms.contains { $0["canonical"] as? String == "GoodParser" && ($0["aliases"] as? [String]) == ["BadParser"] })
+  let preservedManifest = updatedManifest
+  do {
+    try saveWorkspaceVocabularyCorrection(alias: "BadParser", canonical: "", in: workspaceURL)
+    preconditionFailure("Invalid workspace correction was accepted")
+  } catch PersonalVocabularyError.invalidCorrection { }
+  expectTextRegression(try Data(contentsOf: workspaceURL.appendingPathComponent(".linea-vocabulary.json")) == preservedManifest)
+  let workspaceVocabularyURL = workspaceURL.appendingPathComponent(".linea-vocabulary.json")
+  try Data("not json".utf8).write(to: workspaceVocabularyURL)
+  do {
+    try saveWorkspaceVocabularyCorrection(alias: "BadParser", canonical: "GoodParser", in: workspaceURL)
+    preconditionFailure("Corrupt workspace vocabulary was overwritten")
+  } catch is DecodingError { }
+  expectTextRegression(try Data(contentsOf: workspaceVocabularyURL) == Data("not json".utf8))
+  try preservedManifest.write(to: workspaceVocabularyURL)
   try savePersonalVocabularyCorrection(alias: "Tablas", canonical: "Typeless", to: directory.appendingPathComponent("other/personal.json"))
   expectTextRegression(try Data(contentsOf: workspaceURL.appendingPathComponent("package.json")) == package)
   expectTextRegression(try Data(contentsOf: workspaceURL.appendingPathComponent("composer.json")) == composer)
-  expectTextRegression(try Data(contentsOf: workspaceURL.appendingPathComponent(".linea-vocabulary.json")) == workspaceAliases)
+  expectTextRegression(try Data(contentsOf: workspaceURL.appendingPathComponent(".linea-vocabulary.json")) == preservedManifest)
+
+  // Priority preservation, optional phonetics round-trip, CJK pinyin fuzzy matching, and Latin fuzzy matching.
+  let phoneticURL = directory.appendingPathComponent("phonetic-personal.json")
+  let phoneticJSON = Data("""
+  {
+    "terms": [
+      { "canonical": "VelaNova", "aliases": ["Vela nova"], "phonetics": ["wei la nuo wa", "wei la na wa"] },
+      { "canonical": "NovaLoom", "aliases": ["Nova loom"], "phonetics": ["nuo wa lu mu", "诺瓦卢姆"] },
+      { "canonical": "AlphaOcean", "aliases": [] },
+      { "canonical": "GraphDeck", "aliases": [] },
+      { "canonical": "AirBridge", "aliases": [], "phonetics": ["ai er bu li ji"] },
+      { "canonical": "PlayForge", "aliases": [] },
+      { "canonical": "Paywall", "aliases": [] }
+    ]
+  }
+  """.utf8)
+  try phoneticJSON.write(to: phoneticURL)
+  let loadedPhonetics = try loadPersonalVocabulary(from: phoneticURL)
+  precondition(loadedPhonetics.map(\.canonical) == ["VelaNova", "NovaLoom", "AlphaOcean", "GraphDeck", "AirBridge", "PlayForge", "Paywall"], "personal vocabulary preserves priority order")
+  precondition(loadedPhonetics[0].phonetics == ["wei la nuo wa", "wei la na wa"])
+  let afterCorrection = try savePersonalVocabularyCorrection(alias: "Vela N", canonical: "VelaNova", to: phoneticURL)
+  precondition(afterCorrection.first?.canonical == "VelaNova" && afterCorrection.first?.phonetics == ["wei la nuo wa", "wei la na wa"], "saving alias preserves priority and phonetics")
+
+  // CJK pinyin fuzzy matches catch real accented transliterations without hardcoding every homophone.
+  let cjkPhoneticCases: [(String, String)] = [
+    ("比如说维拉诺瓦这个功能", "比如说VelaNova这个功能"),
+    ("我们看下微拉那哇的配置", "我们看下VelaNova的配置"),
+    ("伟拉洛瓦今天上线", "VelaNova今天上线"),
+    ("维拉诺娃和微拉纳瓦都要查", "VelaNova和VelaNova都要查"),
+    ("检查诺瓦卢姆和诺娃路木服务", "检查NovaLoom和NovaLoom服务"),
+    ("洛瓦鲁姆和诺瓦鹿木日志", "NovaLoom和NovaLoom日志"),
+    ("调用艾尔布里吉接口", "调用AirBridge接口"),
+  ]
+  for (input, expected) in cjkPhoneticCases {
+    expectTextRegression(applyWorkspaceVocabulary(to: input, entries: loadedPhonetics), expected)
+  }
+
+  // Adversarial everyday Chinese phrases must never false-positive into phonetic vocabulary entries.
+  let cjkSafeProse = [
+    "账号被拉黑了需要处理",
+    "他被拉来了现场",
+    "我本来拿了两个方案",
+    "别拉那了先看这里",
+    "这趟白来了吧",
+    "为了那事不用管",
+    "给了那个再确认",
+    "背了那了一遍",
+    "不要忘了提交代码",
+    "本来就了不起",
+    "进度条被拉满了",
+    "人都被拉走了",
+    "门被拉住了打不开",
+  ]
+  for sentence in cjkSafeProse {
+    expectTextRegression(applyWorkspaceVocabulary(to: sentence, entries: loadedPhonetics), sentence)
+  }
+
+  // Latin phonetic fuzzy matches catch close misspellings while keeping inflections, paths, and unrelated words safe.
+  let latinFuzzyCases: [(String, String)] = [
+    ("Check AlphOcean and AlphaOcen status", "Check AlphaOcean and AlphaOcean status"),
+    ("Open GrafDeck dashboard", "Open GraphDeck dashboard"),
+    ("Deploy Vela Nava and Velanova", "Deploy VelaNova and VelaNova"),
+    ("Check Novaloomm and Nova Lomm", "Check NovaLoom and NovaLoom"),
+    ("Update Paywalls and GraphDecks plural", "Update Paywalls and GraphDecks plural"),
+    ("Check payroll and payload and application", "Check payroll and payload and application"),
+    ("Open src/GrafDeck/main.swift and GrafDeck_v2", "Open src/GrafDeck/main.swift and GrafDeck_v2"),
+  ]
+  for (input, expected) in latinFuzzyCases {
+    expectTextRegression(applyWorkspaceVocabulary(to: input, entries: loadedPhonetics), expected)
+  }
+  // Exact alias wins over fuzzy match and does not double-trigger.
+  expectTextRegression(
+    applyWorkspaceVocabulary(to: "Vela nova 和维拉诺瓦", entries: loadedPhonetics),
+    "VelaNova 和VelaNova"
+  )
+
+  // Round 1 regressions: Bundle-ID & Chinese macOS terminal/chat/IDE classification, Layer B everyday English protection,
+  // Layer A missing Mandarin finals + ü preservation + unspaced pinyin + 3-char common-bigram guard.
+  expectTextRegression(!paragraphFormattingAllowed(appName: "终端"))
+  expectTextRegression(!paragraphFormattingAllowed(appName: "Ghostty"))
+  expectTextRegression(!paragraphFormattingAllowed(appName: "CustomName", bundleIdentifier: "com.apple.Terminal"))
+  expectTextRegression(isCodeEditorApp(appName: "Unknown", bundleIdentifier: "com.microsoft.VSCode"))
+  expectTextRegression(isChatApp(appName: "微信"))
+  expectTextRegression(isChatApp(appName: "Unknown", bundleIdentifier: "com.tencent.xinWeChat"))
+  expectTextRegression(normalizedChatSingleSentencePunctuation("后天上午十点开会吧。"), "后天上午十点开会吧")
+  expectTextRegression(normalizedChatSingleSentencePunctuation("为什么这个接口会超时呢？"), "为什么这个接口会超时呢？")
+  expectTextRegression(normalizedChatSingleSentencePunctuation("太好了！"), "太好了！")
+  expectTextRegression(normalizedChatSingleSentencePunctuation("第一句。第二句。"), "第一句。第二句。")
+
+  // Everyday English phrases must NEVER be corrupted by Layer B fuzzy matching against built-in defaultTechLexicon!
+  let safeEnglishPhrases = [
+    "The election result is premier news",
+    "Download from Google Play and check data log",
+    "Store it in a fast app with code preview",
+    "Check file base and test light with click mouse",
+    "Read the spring book in story box and wind sure",
+    "Use Tailwind CSS for styling",
+  ]
+  for phrase in safeEnglishPhrases {
+    expectTextRegression(applyWorkspaceVocabulary(to: phrase, entries: defaultTechLexicon), phrase)
+  }
+  // Symmetric inflection guard: lowercase scraped "settings"/"services" must not corrupt singular words.
+  let pluralEntries = [
+    WorkspaceVocabularyEntry(canonical: "Settings"),
+    WorkspaceVocabularyEntry(canonical: "Services"),
+    WorkspaceVocabularyEntry(canonical: "settings"),
+  ]
+  expectTextRegression(applyWorkspaceVocabulary(to: "check setting and service", entries: pluralEntries), "check setting and service")
+
+  // Layer A unspaced pinyin, ü preservation, missing finals (ong/iao/iu), and 3-char common-word guard.
+  let cjkRound1Entries = [
+    WorkspaceVocabularyEntry(canonical: "VelaNova", phonetics: ["weilanuowa"]),
+    WorkspaceVocabularyEntry(canonical: "LvXiong", phonetics: ["lv xiong iao"]),
+    WorkspaceVocabularyEntry(canonical: "Velas", phonetics: ["wei la si"]),
+    WorkspaceVocabularyEntry(canonical: "MaxOS", phonetics: ["ma ke si"]),
+  ]
+  expectTextRegression(applyWorkspaceVocabulary(to: "检查维拉诺瓦配置", entries: cjkRound1Entries), "检查VelaNova配置")
+  expectTextRegression(applyWorkspaceVocabulary(to: "未来是美好的", entries: cjkRound1Entries), "未来是美好的")
+  expectTextRegression(applyWorkspaceVocabulary(to: "这码可是对的", entries: cjkRound1Entries), "这码可是对的")
+
+  // Round 2 regressions: closed-set Mandarin syllable DP splitter (tian+an+men, ying+er+ke, yong+you+yun, nv+er+guo) + short English safety.
+  let cjkRound2Entries = [
+    WorkspaceVocabularyEntry(canonical: "TianAnMenApp", phonetics: ["tiananmen"]),
+    WorkspaceVocabularyEntry(canonical: "YingErKeSDK", phonetics: ["yingerke"]),
+    WorkspaceVocabularyEntry(canonical: "YongYouYunKit", phonetics: ["yongyouyun"]),
+    WorkspaceVocabularyEntry(canonical: "NvErGuoApp", phonetics: ["nverguo"]),
+  ]
+  expectTextRegression(applyWorkspaceVocabulary(to: "打开天安门应用", entries: cjkRound2Entries), "打开TianAnMenApp应用")
+  expectTextRegression(applyWorkspaceVocabulary(to: "接入婴儿科接口", entries: cjkRound2Entries), "接入YingErKeSDK接口")
+  expectTextRegression(applyWorkspaceVocabulary(to: "配置用友云服务", entries: cjkRound2Entries), "配置YongYouYunKit服务")
+  expectTextRegression(applyWorkspaceVocabulary(to: "启动女儿国页面", entries: cjkRound2Entries), "启动NvErGuoApp页面")
+  let round2ShortEnglish = "We can see the next shift demo nation strike strip clause reacts raw map"
+  expectTextRegression(applyWorkspaceVocabulary(to: round2ShortEnglish, entries: defaultTechLexicon), round2ShortEnglish)
+
+  // Round 3 regressions: Pangu spacing after ASCII slash tokens (CI/CD, A/B, feature/login) + ellipsis preservation in chat.
+  expectTextRegression(formattedCJKSpacing("今天把CI/CD流程和Xcode16配置好"), "今天把 CI/CD 流程和 Xcode16 配置好")
+  expectTextRegression(formattedCJKSpacing("A/B测试的QPS提升50%"), "A/B 测试的 QPS 提升 50%")
+  expectTextRegression(formattedCJKSpacing("切到feature/login分支用Swift跑测试"), "切到 feature/login 分支用 Swift 跑测试")
+  expectTextRegression(formattedCJKSpacing("查看docs/中文/README.md文档"), "查看 docs/中文/README.md 文档")
+  expectTextRegression(normalizedChatSingleSentencePunctuation("好的..."), "好的...")
+
   print("PASS: text regression tests")
 }
 

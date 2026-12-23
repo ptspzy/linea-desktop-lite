@@ -51,3 +51,41 @@ func removeStaleCaptureFiles(
     try? FileManager.default.removeItem(at: file)
   }
 }
+
+/// Converts a Quartz/Accessibility top-left screen rectangle into AppKit bottom-left coordinates.
+func appKitRect(fromQuartzRect quartz: CGRect, primaryScreenHeight: CGFloat) -> CGRect? {
+  guard primaryScreenHeight > 0, primaryScreenHeight.isFinite,
+        quartz.origin.x.isFinite, quartz.origin.y.isFinite,
+        quartz.size.width.isFinite, quartz.size.height.isFinite,
+        quartz.size.width >= 0, quartz.size.height >= 0 else {
+    return nil
+  }
+  return CGRect(
+    x: quartz.origin.x,
+    y: primaryScreenHeight - quartz.origin.y - quartz.size.height,
+    width: quartz.size.width,
+    height: quartz.size.height
+  )
+}
+
+/// Selects a clean AppKit anchor rectangle near the active text caret or compact input box.
+/// Ignores whole-window editor canvases so the live subtitle cleanly falls back to the bottom HUD.
+func usableFocusedAnchorRect(
+  caretQuartzRect: CGRect?,
+  elementQuartzRect: CGRect?,
+  primaryScreenHeight: CGFloat
+) -> CGRect? {
+  if let caret = caretQuartzRect,
+     caret.size.height > 0, caret.size.height <= 200,
+     caret.size.width >= 0, caret.size.width <= 1200,
+     let converted = appKitRect(fromQuartzRect: caret, primaryScreenHeight: primaryScreenHeight) {
+    return converted
+  }
+  if let element = elementQuartzRect,
+     element.size.width >= 40, element.size.width <= 2400,
+     element.size.height >= 16, element.size.height <= 220,
+     let converted = appKitRect(fromQuartzRect: element, primaryScreenHeight: primaryScreenHeight) {
+    return converted
+  }
+  return nil
+}

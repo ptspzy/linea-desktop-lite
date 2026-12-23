@@ -24,6 +24,37 @@ private enum QualityError: LocalizedError {
   }
 }
 
+private func exactTermPresent(_ term: String, in text: String) -> Bool {
+  guard !term.isEmpty else { return false }
+  var searchStart = text.startIndex
+  while searchStart < text.endIndex,
+        let range = text.range(of: term, range: searchStart..<text.endIndex) {
+    let leftIsBoundary = range.lowerBound == text.startIndex
+      || !isASCIITermCharacter(text[text.index(before: range.lowerBound)])
+    let rightIsBoundary = range.upperBound == text.endIndex
+      || !isASCIITermCharacter(text[range.upperBound])
+    if leftIsBoundary && rightIsBoundary { return true }
+    searchStart = text.index(after: range.lowerBound)
+  }
+  return false
+}
+
+private func isASCIITermCharacter(_ character: Character) -> Bool {
+  character.unicodeScalars.allSatisfy {
+    $0.isASCII && (CharacterSet.alphanumerics.contains($0) || $0 == "_")
+  }
+}
+
+private func termsFromEnvironment(_ key: String) throws -> [String] {
+  guard let encoded = ProcessInfo.processInfo.environment[key] else { return [] }
+  guard let data = Data(base64Encoded: encoded),
+        let terms = try? JSONSerialization.jsonObject(with: data) as? [String],
+        terms.allSatisfy({ !$0.isEmpty && !$0.contains(where: \.isNewline) }) else {
+    throw QualityError.failed("Invalid \(key) term list.")
+  }
+  return terms
+}
+
 // Only use the checked-in synthetic fixture here, never a user's corpus recording.
 private func writeLongFixture(from source: URL, to destination: URL) throws {
   let input = try AVAudioFile(forReading: source)
@@ -61,8 +92,12 @@ private func checkQuality() throws {
         let modelPath = environment["LINEA_MODEL_PATH"],
         let architecture = QwenRuntimeConfiguration.Architecture(rawValue: environment["LINEA_RUNTIME_ARCH"] ?? "")
   else { throw QualityError.failed("Set LINEA_QWEN_RUNTIME, LINEA_MODEL_PATH and LINEA_RUNTIME_ARCH (arm64 or x86_64).") }
+  let profile = QwenModelProfile(rawValue: environment["LINEA_MODEL_PROFILE"] ?? "") ?? .qwen0_6B
   let runtime = QwenRuntimeConfiguration(
-    runtimeURL: URL(fileURLWithPath: runtimePath), modelURL: URL(fileURLWithPath: modelPath), architecture: architecture
+    runtimeURL: URL(fileURLWithPath: runtimePath),
+    modelURL: URL(fileURLWithPath: modelPath),
+    architecture: architecture,
+    backend: profile.crispBackendName
   )
   let directory = FileManager.default.temporaryDirectory.appendingPathComponent("linea-quality-audio-\(UUID().uuidString)")
   try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -102,7 +137,10 @@ private func checkQuality() throws {
   let finalText = formattedTranscript(
     applyWorkspaceVocabulary(to: raw, entries: defaultDeveloperVocabulary), paragraphBreaks: true
   )
-  let missingTerms = arguments.dropFirst(2).filter { !finalText.contains($0) }
+  let requiredTerms = Array(arguments.dropFirst(2)) + (try termsFromEnvironment("LINEA_REQUIRED_TERMS_B64"))
+  let forbiddenTerms = try termsFromEnvironment("LINEA_FORBIDDEN_TERMS_B64")
+  let missingTerms = requiredTerms.filter { !exactTermPresent($0, in: finalText) }
+  let unexpectedTerms = forbiddenTerms.filter { exactTermPresent($0, in: finalText) }
   let distance = editDistance(Array(finalText), Array(reference))
   let rawCER = Double(editDistance(Array(raw), Array(reference))) / Double(max(1, reference.count))
   let cer = Double(distance) / Double(max(1, reference.count))
@@ -111,7 +149,8 @@ private func checkQuality() throws {
   print(finalText)
   fputs(String(format: "RAW_CER %.4f\n", rawCER), stderr)
   fputs(String(format: "CER %.4f\n", cer), stderr)
-  guard missingTerms.isEmpty else { throw QualityError.failed("Missing terms: \(missingTerms.joined(separator: ", "))") }
+  guard missingTerms.isEmpty else { throw QualityError.failed("Missing exact terms: \(missingTerms.joined(separator: ", "))") }
+  guard unexpectedTerms.isEmpty else { throw QualityError.failed("Unexpected terms: \(unexpectedTerms.joined(separator: ", "))") }
   guard cer <= maximumCER else {
     throw QualityError.failed(String(format: "CER %.4f exceeds %.2f", cer, maximumCER))
   }

@@ -73,12 +73,12 @@ final class HistoryMenuView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     weekLabel.frame = NSRect(x: todayLabel.frame.maxX, y: 36, width: width * 0.35, height: 16)
     activityView.frame = NSRect(x: 14, y: 62, width: width, height: 66)
     searchField.frame = NSRect(x: 14, y: 140, width: width, height: 24)
-    scrollView.frame = NSRect(x: 14, y: 174, width: width, height: max(40, bounds.height - 264))
+    scrollView.frame = NSRect(x: 14, y: 174, width: width, height: max(40, bounds.height - 280))
     scrollView.tile()
     textColumn.width = max(40, scrollView.contentSize.width - timeColumn.width - appColumn.width - 18)
     emptyLabel.frame = NSRect(x: 26, y: scrollView.frame.midY - 9, width: max(0, width - 24), height: 18)
     separator.frame = NSRect(x: 14, y: scrollView.frame.maxY + 5, width: width, height: 1)
-    previewScrollView.frame = NSRect(x: 14, y: scrollView.frame.maxY + 14, width: width, height: 32)
+    previewScrollView.frame = NSRect(x: 14, y: scrollView.frame.maxY + 12, width: width, height: 48)
     preview.frame.size.width = previewScrollView.contentSize.width
     preview.textContainer?.containerSize = NSSize(width: previewScrollView.contentSize.width, height: .greatestFiniteMagnitude)
     for (index, button) in [copyButton, correctButton, deleteButton].enumerated() {
@@ -232,10 +232,22 @@ final class HistoryMenuView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     copyButton.isEnabled = entry != nil
     correctButton.isEnabled = entry != nil && onCorrect != nil
     deleteButton.isEnabled = entry != nil && onDelete != nil
-    preview.string = entry?.text ?? ""
+    if let entry {
+      if let raw = entry.rawText, !raw.isEmpty, raw != entry.text {
+        preview.string = "\(entry.text)\n\n[润色前原文]\n\(raw)"
+      } else {
+        preview.string = entry.text
+      }
+    } else {
+      preview.string = ""
+    }
     preview.scrollToBeginningOfDocument(nil)
     detailLabel.stringValue = entry.map {
-      [formattedDate($0.createdAt), $0.appName].compactMap { $0 }.joined(separator: " · ")
+      [
+        formattedDate($0.createdAt),
+        $0.appName,
+        $0.llmApplied == true ? "已润色" : nil,
+      ].compactMap { $0 }.joined(separator: " · ")
     } ?? "未选择记录"
     detailLabel.toolTip = detailLabel.stringValue
   }
@@ -264,13 +276,34 @@ final class HistoryMenuView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     return visibleEntries[tableView.selectedRow]
   }
 
+  private static let timeOnlyFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.locale = .current
+    f.dateFormat = "HH:mm"
+    return f
+  }()
+
+  private static let monthDayFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.locale = .current
+    f.dateFormat = "M/d"
+    return f
+  }()
+
+  private static let fullDateTimeFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.locale = .current
+    f.dateFormat = "yyyy/M/d HH:mm"
+    return f
+  }()
+
   private func formattedDate(_ date: Date, compact: Bool = false) -> String {
-    let formatter = DateFormatter()
-    formatter.locale = .current
-    formatter.dateFormat = compact
-      ? (Calendar.current.isDate(date, inSameDayAs: now) ? "HH:mm" : "M/d")
-      : "yyyy/M/d HH:mm"
-    return formatter.string(from: date)
+    if compact {
+      return Calendar.current.isDate(date, inSameDayAs: now)
+        ? Self.timeOnlyFormatter.string(from: date)
+        : Self.monthDayFormatter.string(from: date)
+    }
+    return Self.fullDateTimeFormatter.string(from: date)
   }
 }
 
@@ -347,11 +380,15 @@ final class HistoryActivityView: NSView {
     }
   }
 
+  private static let dayDateFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.dateFormat = "yyyy/M/d"
+    return f
+  }()
+
   func dayToolTip(at point: NSPoint) -> String? {
     guard let cell = cells.first(where: { $0.rect.insetBy(dx: -1, dy: -1).contains(point) }) else { return nil }
-    let formatter = DateFormatter()
-    formatter.dateFormat = "yyyy/M/d"
-    return "\(formatter.string(from: cell.day.date)) · \(cell.day.count) 条 · \(cell.day.characters) 字（已保留）"
+    return "\(Self.dayDateFormatter.string(from: cell.day.date)) · \(cell.day.count) 条 · \(cell.day.characters) 字（已保留）"
   }
 
   @objc func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData: UnsafeMutableRawPointer?) -> String {

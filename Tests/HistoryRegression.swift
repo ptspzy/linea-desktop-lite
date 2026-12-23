@@ -10,6 +10,9 @@ func runHistoryRegressionTests() throws {
   encoder.dateEncodingStrategy = .millisecondsSince1970
   let old = HistoryEntry(id: "old", createdAt: now.addingTimeInterval(-400 * 86_400), text: "old", duration: 1, appName: nil)
   let first = HistoryEntry(id: "first", createdAt: now, text: "first", duration: 2, appName: "TextEdit")
+  let diffPair = autoDiffCorrectionPair(original: "它在 AcmeApp 上有哪些优化", edited: "它在 macOS 上有哪些优化")
+  precondition(diffPair?.wrong == "AcmeApp" && diffPair?.correct == "macOS", "autoDiffCorrectionPair extracts edited token cleanly")
+  precondition(autoDiffCorrectionPair(original: "same", edited: "same") == nil)
   let second = HistoryEntry(id: "second", createdAt: now.addingTimeInterval(-1), text: "second", duration: 3, appName: "Notes")
   let original = [first, second, old]
   let url = root.appendingPathComponent("legacy.json")
@@ -133,6 +136,16 @@ func runHistoryRegressionTests() throws {
   let activity = historyActivity(entries: original, endingAt: now, days: 7, calendar: .current)
   precondition(activity.reduce(0) { $0 + $1.count } == 2)
   precondition(filteredHistoryEntries(original, query: " NOTES ") == [second])
+  let polishedEntry = HistoryEntry(
+    id: "polished",
+    createdAt: now,
+    text: "后天上午十点开会吧。",
+    duration: 4,
+    appName: "WeChat",
+    rawText: "明天下午三点，不对，改成后天上午十点开会吧。",
+    llmApplied: true
+  )
+  precondition(filteredHistoryEntries([polishedEntry], query: "明天下午三点") == [polishedEntry], "history search must match rawText")
   print("History regression tests passed")
 }
 
@@ -211,6 +224,20 @@ func runHistoryMenuRegressionTests(snapshotDirectory: URL) throws {
   precondition(table.numberOfRows == 0 && preview.string.isEmpty && buttons.allSatisfy { !$0.isEnabled })
   view.update(entries: [], now: now)
   precondition(table.numberOfRows == 0 && preview.string.isEmpty)
+  search.stringValue = ""
+  let polishedMenuEntry = HistoryEntry(
+    id: "polished-menu",
+    createdAt: now,
+    text: "后天上午十点开会吧。",
+    duration: 3,
+    appName: "WeChat",
+    rawText: "明天下午三点，不对，改成后天上午十点开会吧。",
+    llmApplied: true
+  )
+  view.update(entries: [polishedMenuEntry], now: now)
+  precondition(preview.string.contains("[润色前原文]") && preview.string.contains("明天下午三点"), "Polished history entry previews rawText")
+  buttons.first { $0.toolTip == "复制记录" }!.performClick(nil)
+  precondition(clipboard.string(forType: .string) == "后天上午十点开会吧。", "Copy must copy polished text, not rawText footer")
   print("History menu regression tests passed; snapshots: \(snapshotDirectory.path)")
 }
 #endif

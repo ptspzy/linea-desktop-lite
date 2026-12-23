@@ -1,0 +1,1019 @@
+diff --git a/crisp_audio/src/audio_tower.cpp b/crisp_audio/src/audio_tower.cpp
+index 08c73cf1..b8d3d043 100644
+--- a/crisp_audio/src/audio_tower.cpp
++++ b/crisp_audio/src/audio_tower.cpp
+@@ -99,6 +99,7 @@ struct layer_block {
+     ggml_tensor *attn_q_w = nullptr, *attn_q_b = nullptr;
+     ggml_tensor *attn_k_w = nullptr, *attn_k_b = nullptr;
+     ggml_tensor *attn_v_w = nullptr, *attn_v_b = nullptr;
++    ggml_tensor *attn_qkv_w = nullptr, *attn_qkv_b = nullptr;
+     ggml_tensor *attn_out_w = nullptr, *attn_out_b = nullptr;
+     ggml_tensor *ffn_norm_w = nullptr, *ffn_norm_b = nullptr;
+     ggml_tensor *ffn_up_w = nullptr, *ffn_up_b = nullptr;
+@@ -140,11 +141,17 @@ struct crisp_audio_context {
+ 
+     ggml_context* model_ctx = nullptr;
+     ggml_backend_buffer_t model_buf = nullptr;
++    ggml_context* fused_ctx = nullptr;
++    ggml_backend_buffer_t fused_buf = nullptr;
+     core_gguf::tensor_map tensors; // alias tracks the per-repo map choice (see gguf_loader.h)
+ 
++    std::vector<float> mel_window_f32;
++    std::vector<float> mel_filters_f32;
++
+     ggml_backend_t backend = nullptr;
+     ggml_backend_t backend_cpu = nullptr;
+     ggml_backend_sched_t sched = nullptr;
++    bool is_metal = false;
+ 
+     std::vector<uint8_t> compute_meta;
+ 
+@@ -160,6 +167,33 @@ struct crisp_audio_context {
+ namespace {
+ 
+ void crisp_audio_dft(const float* in, int N, float* out) {
++    if (N == 25) {
++        static float c25[25][25];
++        static float s25[25][25];
++        static const bool init = [] {
++            for (int k = 0; k < 25; k++) {
++                for (int n = 0; n < 25; n++) {
++                    float ang = -2.0f * (float)M_PI * (float)k * (float)n / 25.0f;
++                    c25[k][n] = std::cos(ang);
++                    s25[k][n] = std::sin(ang);
++                }
++            }
++            return true;
++        }();
++        (void)init;
++        for (int k = 0; k < 25; k++) {
++            float re = 0.0f, im = 0.0f;
++            const float* ck = c25[k];
++            const float* sk = s25[k];
++            for (int n = 0; n < 25; n++) {
++                re += in[n] * ck[n];
++                im += in[n] * sk[n];
++            }
++            out[2 * k] = re;
++            out[2 * k + 1] = im;
++        }
++        return;
++    }
+     for (int k = 0; k < N; k++) {
+         float re = 0.0f, im = 0.0f;
+         for (int n = 0; n < N; n++) {
+@@ -193,10 +227,28 @@ void crisp_audio_fft_recursive(float* in, int N, float* out) {
+         odd[i] = in[2 * i + 1];
+     float* odd_fft = even_fft + N;
+     crisp_audio_fft_recursive(odd, half_N, odd_fft);
++    // Precompute twiddle factors for the standard Whisper n_fft=400 tree (400, 200, 100, 50).
++    static float tw_c[401], tw_s[401];
++    static const bool tw_init = [] {
++        for (int k = 0; k < 200; k++) {
++            float ang = -2.0f * (float)M_PI * (float)k / 400.0f;
++            tw_c[k] = std::cos(ang);
++            tw_s[k] = std::sin(ang);
++        }
++        return true;
++    }();
++    (void)tw_init;
++    const int tw_stride = (N == 400) ? 1 : (N == 200) ? 2 : (N == 100) ? 4 : (N == 50) ? 8 : 0;
+     for (int k = 0; k < half_N; k++) {
+-        float ang = -2.0f * (float)M_PI * (float)k / (float)N;
+-        float re = std::cos(ang);
+-        float im = std::sin(ang);
++        float re, im;
++        if (tw_stride > 0) {
++            re = tw_c[k * tw_stride];
++            im = tw_s[k * tw_stride];
++        } else {
++            float ang = -2.0f * (float)M_PI * (float)k / (float)N;
++            re = std::cos(ang);
++            im = std::sin(ang);
++        }
+         float re_odd = odd_fft[2 * k];
+         float im_odd = odd_fft[2 * k + 1];
+         out[2 * k] = even_fft[2 * k] + re * re_odd - im * im_odd;
+@@ -365,6 +417,63 @@ bool load_model(crisp_audio_context& ctx, const char* path, const crisp_audio_pa
+             return false;
+     }
+ 
++    // Fuse encoder Q+K+V weights + biases per layer into one matmul + one bias add.
++    {
++        bool can_fuse = !w.blocks.empty();
++        for (const auto& b : w.blocks) {
++            if (!b.attn_q_w || !b.attn_k_w || !b.attn_v_w || !b.attn_q_b || !b.attn_k_b || !b.attn_v_b ||
++                b.attn_q_w->type != b.attn_k_w->type || b.attn_q_w->type != b.attn_v_w->type ||
++                b.attn_q_w->ne[0] != b.attn_k_w->ne[0] || b.attn_q_w->ne[0] != b.attn_v_w->ne[0] ||
++                b.attn_q_b->type != b.attn_k_b->type || b.attn_q_b->type != b.attn_v_b->type) {
++                can_fuse = false;
++                break;
++            }
++        }
++        if (can_fuse) {
++            const size_t n_tensors = w.blocks.size() * 2;
++            ggml_init_params fgp = {ggml_tensor_overhead() * n_tensors + 512, nullptr, true};
++            ctx.fused_ctx = ggml_init(fgp);
++            if (ctx.fused_ctx) {
++                for (auto& b : w.blocks) {
++                    const int64_t rows = b.attn_q_w->ne[1] + b.attn_k_w->ne[1] + b.attn_v_w->ne[1];
++                    b.attn_qkv_w = ggml_new_tensor_2d(ctx.fused_ctx, b.attn_q_w->type, b.attn_q_w->ne[0], rows);
++                    b.attn_qkv_b = ggml_new_tensor_1d(ctx.fused_ctx, b.attn_q_b->type, rows);
++                }
++                ctx.fused_buf = ggml_backend_alloc_ctx_tensors_from_buft(
++                    ctx.fused_ctx, ggml_backend_get_default_buffer_type(ctx.backend));
++                if (ctx.fused_buf) {
++                    std::vector<uint8_t> tmp;
++                    for (auto& b : w.blocks) {
++                        const size_t qb = ggml_nbytes(b.attn_q_w);
++                        const size_t kb = ggml_nbytes(b.attn_k_w);
++                        const size_t vb = ggml_nbytes(b.attn_v_w);
++                        tmp.resize(qb + kb + vb);
++                        ggml_backend_tensor_get(b.attn_q_w, tmp.data(), 0, qb);
++                        ggml_backend_tensor_get(b.attn_k_w, tmp.data() + qb, 0, kb);
++                        ggml_backend_tensor_get(b.attn_v_w, tmp.data() + qb + kb, 0, vb);
++                        ggml_backend_tensor_set(b.attn_qkv_w, tmp.data(), 0, tmp.size());
++
++                        const size_t qbb = ggml_nbytes(b.attn_q_b);
++                        const size_t kbb = ggml_nbytes(b.attn_k_b);
++                        const size_t vbb = ggml_nbytes(b.attn_v_b);
++                        tmp.resize(qbb + kbb + vbb);
++                        ggml_backend_tensor_get(b.attn_q_b, tmp.data(), 0, qbb);
++                        ggml_backend_tensor_get(b.attn_k_b, tmp.data() + qbb, 0, kbb);
++                        ggml_backend_tensor_get(b.attn_v_b, tmp.data() + qbb + kbb, 0, vbb);
++                        ggml_backend_tensor_set(b.attn_qkv_b, tmp.data(), 0, tmp.size());
++                    }
++                } else {
++                    ggml_free(ctx.fused_ctx);
++                    ctx.fused_ctx = nullptr;
++                    for (auto& b : w.blocks) {
++                        b.attn_qkv_w = nullptr;
++                        b.attn_qkv_b = nullptr;
++                    }
++                }
++            }
++        }
++    }
++
+     // Precompute sinusoidal positional embedding (Whisper-style).
+     {
+         const int C = (int)ctx.hp.d_model;
+@@ -482,9 +591,11 @@ ggml_cgraph* build_graph_qwen_omni(crisp_audio_context& ctx, int T_chunk, int nu
+     const int N_seq = (N_keep > 0 && N_keep < N_padded) ? N_keep : N_padded;
+     // window_frames > 0 selects the block-diagonal windowed attention path
+     // (no dense mask tensor at all — O(N·W) memory instead of O(N²)).
++    const bool use_metal_flash = ctx.is_metal && window_frames <= 0;
++    const bool need_mask = window_frames <= 0 && (!use_metal_flash || hp.attn_window_mode == 1);
+     ggml_tensor* mask_in = nullptr;
+-    if (window_frames <= 0) {
+-        mask_in = ggml_new_tensor_2d(g, GGML_TYPE_F32, N_seq, N_seq);
++    if (need_mask) {
++        mask_in = ggml_new_tensor_2d(g, use_metal_flash ? GGML_TYPE_F16 : GGML_TYPE_F32, N_seq, N_seq);
+         ggml_set_name(mask_in, "attn_mask");
+         ggml_set_input(mask_in);
+     }
+@@ -492,22 +603,26 @@ ggml_cgraph* build_graph_qwen_omni(crisp_audio_context& ctx, int T_chunk, int nu
+     auto bias_4d = [&](ggml_tensor* b) {
+         return ggml_cast(g, ggml_reshape_4d(g, b, 1, 1, b->ne[0], 1), GGML_TYPE_F32);
+     };
++    auto conv2d = [&](ggml_tensor* kw, ggml_tensor* in) {
++        return ctx.is_metal ? ggml_conv_2d_direct(g, kw, in, 2, 2, 1, 1, 1, 1)
++                            : ggml_conv_2d(g, kw, in, 2, 2, 1, 1, 1, 1);
++    };
+ 
+-    ggml_tensor* cur = ggml_conv_2d(g, w.conv1_w, mel, 2, 2, 1, 1, 1, 1);
++    ggml_tensor* cur = conv2d(w.conv1_w, mel);
+     cur = ggml_add(g, cur, bias_4d(w.conv1_b));
+     cur = ggml_gelu_erf(g, cur);
+     if (getenv("CRISP_AUDIO_DUMP_STAGES")) {
+         ggml_set_name(cur, "conv1_out");
+         ggml_set_output(cur);
+     }
+-    cur = ggml_conv_2d(g, w.conv2_w, cur, 2, 2, 1, 1, 1, 1);
++    cur = conv2d(w.conv2_w, cur);
+     cur = ggml_add(g, cur, bias_4d(w.conv2_b));
+     cur = ggml_gelu_erf(g, cur);
+     if (getenv("CRISP_AUDIO_DUMP_STAGES")) {
+         ggml_set_name(cur, "conv2_out");
+         ggml_set_output(cur);
+     }
+-    cur = ggml_conv_2d(g, w.conv3_w, cur, 2, 2, 1, 1, 1, 1);
++    cur = conv2d(w.conv3_w, cur);
+     cur = ggml_add(g, cur, bias_4d(w.conv3_b));
+     cur = ggml_gelu_erf(g, cur);
+     if (getenv("CRISP_AUDIO_DUMP_STAGES")) {
+@@ -522,10 +637,11 @@ ggml_cgraph* build_graph_qwen_omni(crisp_audio_context& ctx, int T_chunk, int nu
+     GGML_ASSERT(C_out == (int)hp.conv_ch);
+ 
+     cur = ggml_cont(g, ggml_permute(g, cur, 2, 0, 1, 3));
+-    cur = ggml_reshape_3d(g, cur, F_out * C_out, T_out, num_chunks);
++    cur = ggml_reshape_2d(g, cur, F_out * C_out, T_out * num_chunks);
+     cur = ggml_mul_mat(g, w.conv_out_w, cur);
+     if (w.conv_out_b)
+         cur = ggml_add(g, cur, w.conv_out_b);
++    cur = ggml_reshape_3d(g, cur, d, T_out, num_chunks);
+ 
+     cur = ggml_add(g, cur, pe_in);
+ 
+@@ -552,13 +668,30 @@ ggml_cgraph* build_graph_qwen_omni(crisp_audio_context& ctx, int T_chunk, int nu
+         x = ggml_mul(g, x, b.attn_norm_w);
+         x = ggml_add(g, x, b.attn_norm_b);
+ 
+-        ggml_tensor* Q = ggml_add(g, ggml_mul_mat(g, b.attn_q_w, x), b.attn_q_b);
+-        ggml_tensor* K = ggml_add(g, ggml_mul_mat(g, b.attn_k_w, x), b.attn_k_b);
+-        ggml_tensor* V = ggml_add(g, ggml_mul_mat(g, b.attn_v_w, x), b.attn_v_b);
++        ggml_tensor* Q;
++        ggml_tensor* K;
++        ggml_tensor* V;
++        if (b.attn_qkv_w && b.attn_qkv_b) {
++            ggml_tensor* qkv = ggml_add(g, ggml_mul_mat(g, b.attn_qkv_w, x), b.attn_qkv_b);
++            const size_t ts = ggml_type_size(qkv->type);
++            Q = ggml_cont(g, ggml_view_2d(g, qkv, d, N_seq, qkv->nb[1], 0));
++            K = ggml_cont(g, ggml_view_2d(g, qkv, d, N_seq, qkv->nb[1], (size_t)d * ts));
++            V = ggml_cont(g, ggml_view_2d(g, qkv, d, N_seq, qkv->nb[1], (size_t)(2 * d) * ts));
++        } else {
++            Q = ggml_add(g, ggml_mul_mat(g, b.attn_q_w, x), b.attn_q_b);
++            K = ggml_add(g, ggml_mul_mat(g, b.attn_k_w, x), b.attn_k_b);
++            V = ggml_add(g, ggml_mul_mat(g, b.attn_v_w, x), b.attn_v_b);
++        }
+ 
+         ggml_tensor* attn;
+         if (window_frames > 0) {
+             attn = windowed_self_attn(g, Q, K, V, d, n_heads, head_dim, N_seq, window_frames, attn_scale);
++        } else if (use_metal_flash) {
++            Q = ggml_permute(g, ggml_reshape_3d(g, Q, head_dim, n_heads, N_seq), 0, 2, 1, 3);
++            K = ggml_permute(g, ggml_reshape_3d(g, K, head_dim, n_heads, N_seq), 0, 2, 1, 3);
++            V = ggml_permute(g, ggml_reshape_3d(g, V, head_dim, n_heads, N_seq), 0, 2, 1, 3);
++            attn = ggml_flash_attn_ext(g, Q, K, V, mask_in, attn_scale, 0.0f, 0.0f);
++            attn = ggml_reshape_2d(g, attn, d, N_seq);
+         } else {
+             Q = ggml_reshape_3d(g, Q, head_dim, n_heads, N_seq);
+             K = ggml_reshape_3d(g, K, head_dim, n_heads, N_seq);
+@@ -664,6 +797,10 @@ struct crisp_audio_context* crisp_audio_init_from_file(const char* gguf_path, co
+     if (!ctx->backend) {
+         ctx->backend = core_cpu_backend::init();
+     }
++    {
++        const char* bn = ggml_backend_name(ctx->backend);
++        ctx->is_metal = !core_cpu_backend::is_cpu(ctx->backend) && bn && std::strncmp(bn, "MTL", 3) == 0;
++    }
+     ctx->backend_cpu = core_cpu_backend::is_cpu(ctx->backend) ? nullptr : core_cpu_backend::init();
+     if (ctx->backend_cpu) {
+         core_cpu_backend::set_n_threads(ctx->backend_cpu, ctx->n_threads);
+@@ -713,6 +850,10 @@ void crisp_audio_free(struct crisp_audio_context* ctx) {
+ #endif
+     if (ctx->sched)
+         ggml_backend_sched_free(ctx->sched);
++    if (ctx->fused_buf)
++        ggml_backend_buffer_free(ctx->fused_buf);
++    if (ctx->fused_ctx)
++        ggml_free(ctx->fused_ctx);
+     // model_buf came from core_gguf::load_weights, so on a device advertising
+     // buffer_from_host_ptr it is a view onto a host mmap the backend does not
+     // own. ggml_backend_buffer_free() alone would leave the weight file mapped
+@@ -765,9 +906,12 @@ float* crisp_audio_compute_mel(struct crisp_audio_context* ctx, const float* sam
+     const int n_mels = (int)hp.n_mels;
+     const int n_freqs = n_fft / 2 + 1;
+ 
+-    std::vector<float> hann, filt;
+-    mel_read_f32(ctx->w.mel_window, hann);  // 1-D (usually F32) — safe either way
+-    mel_read_f32(ctx->w.mel_filters, filt); // 2-D — quantized on q4_k/q8_0 GGUFs
++    if (ctx->mel_window_f32.empty()) {
++        mel_read_f32(ctx->w.mel_window, ctx->mel_window_f32);
++    }
++    if (ctx->mel_filters_f32.empty()) {
++        mel_read_f32(ctx->w.mel_filters, ctx->mel_filters_f32);
++    }
+ 
+     core_mel::Params p;
+     p.n_fft = n_fft;
+@@ -779,15 +923,16 @@ float* crisp_audio_compute_mel(struct crisp_audio_context* ctx, const float* sam
+     p.norm = core_mel::Normalization::GlobalClipMax;
+     p.layout = core_mel::Layout::MelsTime;
+     p.fb_layout = core_mel::FbLayout::FreqsMels;
+-    p.matmul = core_mel::MatmulPrecision::Double;
++    p.matmul = core_mel::MatmulPrecision::Float;
++    p.n_threads = ctx->n_threads;
+     p.log_eps = 1e-10f;
+     p.center_pad = true;
+     p.center_pad_reflect = true; // torch.stft / WhisperFeatureExtractor: pad_mode="reflect"
+     p.drop_last_frame = true;
+ 
+     int T_ret = 0;
+-    auto mel = core_mel::compute(samples, n_samples, hann.data(), n_fft, filt.data(), n_freqs, crisp_audio_fft_wrapper,
+-                                 p, T_ret);
++    auto mel = core_mel::compute(samples, n_samples, ctx->mel_window_f32.data(), n_fft, ctx->mel_filters_f32.data(),
++                                 n_freqs, crisp_audio_fft_wrapper, p, T_ret);
+     if (mel.empty())
+         return nullptr;
+ 
+@@ -917,8 +1062,15 @@ float* crisp_audio_encode(struct crisp_audio_context* ctx, const float* mel_feat
+                                 valid_idx.size() * sizeof(int32_t));
+     }
+ 
+-    if (!windowed_attn)
+-        ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "attn_mask"), mask.data(), 0, mask.size() * sizeof(float));
++    if (ggml_tensor* mask_t = ggml_graph_get_tensor(gf, "attn_mask")) {
++        if (mask_t->type == GGML_TYPE_F16) {
++            std::vector<ggml_fp16_t> mask_h(mask.size());
++            ggml_fp32_to_fp16_row(mask.data(), mask_h.data(), (int64_t)mask.size());
++            ggml_backend_tensor_set(mask_t, mask_h.data(), 0, mask_h.size() * sizeof(ggml_fp16_t));
++        } else {
++            ggml_backend_tensor_set(mask_t, mask.data(), 0, mask.size() * sizeof(float));
++        }
++    }
+ 
+     if (ggml_backend_sched_graph_compute(ctx->sched, gf) != GGML_STATUS_SUCCESS) {
+         fprintf(stderr, "crisp_audio: graph compute failed\n");
+diff --git a/examples/cli/crispasr_backend_qwen3.cpp b/examples/cli/crispasr_backend_qwen3.cpp
+index 5249fa89..4206391e 100644
+--- a/examples/cli/crispasr_backend_qwen3.cpp
++++ b/examples/cli/crispasr_backend_qwen3.cpp
+@@ -78,6 +78,8 @@ public:
+             gguf_free(meta);
+         }
+         raon_ = qwen3_asr_is_raon_speech(ctx_);
++        audio_pad_id_ = special_id("<|audio_pad|>");
++        eos_id_ = special_id("<|im_end|>");
+         return true;
+     }
+ 
+@@ -279,13 +281,11 @@ public:
+         std::vector<int32_t> ids(raw_ids, raw_ids + n_prompt);
+         free(raw_ids);
+ 
+-        // Look up the audio_pad token id by tokenizing just the special token.
+-        int n_pad_id = 0;
+-        int32_t* pad_id_arr = qwen3_asr_tokenize(ctx_, "<|audio_pad|>", &n_pad_id);
+-        int audio_pad_id = -1;
+-        if (pad_id_arr && n_pad_id >= 1)
+-            audio_pad_id = pad_id_arr[0];
+-        free(pad_id_arr);
++        int audio_pad_id = audio_pad_id_;
++        if (audio_pad_id < 0) {
++            audio_pad_id = special_id("<|audio_pad|>");
++            audio_pad_id_ = audio_pad_id;
++        }
+         if (audio_pad_id < 0) {
+             fprintf(stderr, "crispasr[qwen3]: could not resolve <|audio_pad|> id\n");
+             free(audio_embeds);
+@@ -320,13 +320,11 @@ public:
+             return out;
+         }
+ 
+-        // Qwen3 EOS tokens: <|im_end|> (id unknown — look up via tokenize).
+-        int eos_id = -1;
+-        int n_eos = 0;
+-        int32_t* eos_arr = qwen3_asr_tokenize(ctx_, "<|im_end|>", &n_eos);
+-        if (eos_arr && n_eos >= 1)
+-            eos_id = eos_arr[0];
+-        free(eos_arr);
++        int eos_id = eos_id_;
++        if (eos_id < 0) {
++            eos_id = special_id("<|im_end|>");
++            eos_id_ = eos_id;
++        }
+ 
+         // ---- Beam search path ----
+         if (params.beam_size > 1) {
+@@ -457,17 +455,36 @@ public:
+                 logits[last_off + eos_id] = -INFINITY; // disable_eos_on_first_output
+             int next = 0;
+             float next_p = 1.0f;
++            const bool pure_greedy = (n_runs == 1 && dec_cfg.temperature <= 0.0f && dec_cfg.frequency_penalty <= 0.0f && !raon_);
+             if (dec_cfg.temperature > 0.0f) {
+                 std::mt19937_64 seed_rng((dec_cfg.seed != 0 ? dec_cfg.seed : (uint64_t)std::random_device{}()) ^
+                                          (uint64_t)(run * 0x9E3779B97F4A7C15ull));
+                 next = core_greedy_decode::sample_temp(logits + last_off, vocab, dec_cfg.temperature, seed_rng);
++                next_p = core_greedy_decode::softmax_of(logits + last_off, vocab, next, logits[last_off + next]);
+             } else {
+                 next = core_greedy_decode::argmax(logits + last_off, vocab);
++                if (!pure_greedy) {
++                    next_p = core_greedy_decode::softmax_of(logits + last_off, vocab, next, logits[last_off + next]);
++                }
+             }
+-            next_p = core_greedy_decode::softmax_of(logits + last_off, vocab, next, logits[last_off + next]);
+ 
+             free(logits);
+ 
++            if (pure_greedy) {
++                std::vector<int32_t> fast_ids((size_t)max_new);
++                int n_gen = 0;
++                if (qwen3_asr_greedy_decode(ctx_, next, (int)ids.size(), max_new, eos_id, fast_ids.data(), &n_gen)) {
++                    fast_ids.resize((size_t)std::max(0, n_gen));
++                    best_dec.tokens = std::move(fast_ids);
++                    best_dec.probs.clear();
++                } else {
++                    best_dec.tokens = core_greedy_decode::run(ctx_, next, (int)ids.size(), qwen3_asr_embed_tokens,
++                                                              qwen3_asr_run_llm_kv, dec_cfg);
++                    best_dec.probs.clear();
++                }
++                break;
++            }
++
+             auto dec = core_greedy_decode::run_with_probs(ctx_,
+                                                           /*first_token=*/next,
+                                                           /*first_prob=*/next_p,
+@@ -863,6 +880,8 @@ private:
+     }
+ 
+     qwen3_asr_context* ctx_ = nullptr;
++    int audio_pad_id_ = -1;
++    int eos_id_ = -1;
+     std::string stream_recipe_;   // GGUF qwen3asr.streaming_recipe ("r2t2" or "")
+     bool last_ran_out_ = false;   // last greedy decode hit max_new_tokens without EOS
+     std::string last_detected_;   // "language <Name>" header of the last decode ("" if none)
+diff --git a/examples/cli/crispasr_server.cpp b/examples/cli/crispasr_server.cpp
+index a3cecfa9..a6a52e3c 100644
+--- a/examples/cli/crispasr_server.cpp
++++ b/examples/cli/crispasr_server.cpp
+@@ -593,22 +593,67 @@ static transcription_result do_transcribe(const form_part& audio_file, CrispasrB
+         fprintf(stderr, "crispasr-server: processing '%s' (%zu bytes)\n", log_sanitize(audio_file.filename).c_str(),
+                 audio_file.content.size());
+ 
+-    // Write to a secure temporary file for audio decoding.
+-    std::string tmp_path = write_temp_audio(audio_file.content.data(), audio_file.content.size(), audio_file.filename);
+-    if (tmp_path.empty()) {
+-        result.error = "failed to create temporary file for audio";
+-        return result;
+-    }
+-
+-    // Decode audio.
++    // Fast-path in-memory decode for standard 16 kHz mono 16-bit PCM WAV (avoids temp file I/O).
+     std::vector<float> pcmf32;
+     std::vector<std::vector<float>> pcmf32s;
+-    if (!read_audio_data(tmp_path, pcmf32, pcmf32s, rp.diarize)) {
++    bool decoded_in_memory = false;
++    if (!rp.diarize && audio_file.content.size() >= 44) {
++        const auto* b = reinterpret_cast<const uint8_t*>(audio_file.content.data());
++        const size_t sz = audio_file.content.size();
++        auto rd16 = [&](size_t o) -> uint16_t { return (uint16_t)b[o] | ((uint16_t)b[o + 1] << 8); };
++        auto rd32 = [&](size_t o) -> uint32_t {
++            return (uint32_t)b[o] | ((uint32_t)b[o + 1] << 8) | ((uint32_t)b[o + 2] << 16) | ((uint32_t)b[o + 3] << 24);
++        };
++        if (std::memcmp(b, "RIFF", 4) == 0 && std::memcmp(b + 8, "WAVE", 4) == 0) {
++            bool fmt_ok = false;
++            size_t data_off = 0, data_len = 0;
++            size_t pos = 12;
++            while (pos + 8 <= sz) {
++                const uint32_t chunk_sz = rd32(pos + 4);
++                const size_t body = pos + 8;
++                if (body + chunk_sz > sz)
++                    break;
++                if (std::memcmp(b + pos, "fmt ", 4) == 0 && chunk_sz >= 16) {
++                    const uint16_t audio_fmt = rd16(body);
++                    const uint16_t channels = rd16(body + 2);
++                    const uint32_t sample_rate = rd32(body + 4);
++                    const uint16_t bits = rd16(body + 14);
++                    fmt_ok = (audio_fmt == 1 && channels == 1 && sample_rate == 16000 && bits == 16);
++                } else if (std::memcmp(b + pos, "data", 4) == 0) {
++                    data_off = body;
++                    data_len = chunk_sz;
++                    break;
++                }
++                pos = body + chunk_sz + (chunk_sz & 1u);
++            }
++            if (fmt_ok && data_len >= 2 && data_off + data_len <= sz) {
++                const size_t n = data_len / 2;
++                pcmf32.resize(n);
++                const int16_t* s16 = reinterpret_cast<const int16_t*>(b + data_off);
++                constexpr float kInv32768 = 1.0f / 32768.0f;
++                for (size_t i = 0; i < n; i++)
++                    pcmf32[i] = (float)s16[i] * kInv32768;
++                decoded_in_memory = true;
++            }
++        }
++    }
++
++    if (!decoded_in_memory) {
++        // Write to a secure temporary file for audio decoding.
++        std::string tmp_path = write_temp_audio(audio_file.content.data(), audio_file.content.size(), audio_file.filename);
++        if (tmp_path.empty()) {
++            result.error = "failed to create temporary file for audio";
++            return result;
++        }
++
++        // Decode audio.
++        if (!read_audio_data(tmp_path, pcmf32, pcmf32s, rp.diarize)) {
++            std::remove(tmp_path.c_str());
++            result.error = "failed to decode audio (unsupported format or corrupt file)";
++            return result;
++        }
+         std::remove(tmp_path.c_str());
+-        result.error = "failed to decode audio (unsupported format or corrupt file)";
+-        return result;
+     }
+-    std::remove(tmp_path.c_str());
+ 
+     if (pcmf32.empty()) {
+         result.error = "audio file contains no samples";
+diff --git a/src/core/attention.h b/src/core/attention.h
+index ebd3945b..36a0a14b 100644
+--- a/src/core/attention.h
++++ b/src/core/attention.h
+@@ -762,7 +762,8 @@ static inline ggml_tensor* kv_self_attn(ggml_context* ctx0, ggml_cgraph* gf, ggm
+                                         const KvSelfAttnParams& p, ggml_tensor* qkv_w = nullptr, int fixed_kv_len = 0,
+                                         ggml_tensor* kv_indices = nullptr, ggml_tensor* q_b = nullptr,
+                                         ggml_tensor* k_b = nullptr, ggml_tensor* v_b = nullptr,
+-                                        ggml_tensor* o_b = nullptr, ggml_tensor* qkv_b = nullptr) {
++                                        ggml_tensor* o_b = nullptr, ggml_tensor* qkv_b = nullptr,
++                                        ggml_tensor* qk_w = nullptr) {
+     const int hd = p.head_dim;
+     const int n_q = p.n_heads;
+     const int n_kv = p.n_kv_heads;
+@@ -805,6 +806,18 @@ static inline ggml_tensor* kv_self_attn(ggml_context* ctx0, ggml_cgraph* gf, ggm
+             K = ggml_cont(ctx0, K);
+             V = ggml_cont(ctx0, V);
+         }
++    } else if (qk_w) {
++        ggml_tensor* qk = ggml_mul_mat(ctx0, qk_w, x);
++        const int q_dim = n_q * hd;
++        const int kv_dim = n_kv * hd;
++        const size_t ts = ggml_type_size(qk->type);
++        Q = ggml_view_2d(ctx0, qk, q_dim, T, qk->nb[1], 0);
++        K = ggml_view_2d(ctx0, qk, kv_dim, T, qk->nb[1], (size_t)q_dim * ts);
++        if (T > 1) {
++            Q = ggml_cont(ctx0, Q);
++            K = ggml_cont(ctx0, K);
++        }
++        V = ggml_mul_mat(ctx0, v_w, x);
+     } else {
+         Q = ggml_mul_mat(ctx0, q_w, x);
+         K = ggml_mul_mat(ctx0, k_w, x);
+diff --git a/src/qwen3_asr.cpp b/src/qwen3_asr.cpp
+index 0365bee4..db0c54a4 100644
+--- a/src/qwen3_asr.cpp
++++ b/src/qwen3_asr.cpp
+@@ -18,6 +18,7 @@
+ #include "core/crispasr_env.h"
+ #include "core/qwen3_ultra_boundary.h"
+ #include "core/qwen3_ultra_sidecar.h"
++#include "core/step_graph_cache.h"
+ #include "../crisp_audio/include/crisp_audio.h"
+ #include "crispasr_imatrix.h"
+ 
+@@ -184,12 +185,14 @@ struct qwen3_asr_llm_block {
+     ggml_tensor* attn_k_w = nullptr;
+     ggml_tensor* attn_v_w = nullptr;
+     ggml_tensor* attn_qkv_w = nullptr; // fused Q+K+V for single matmul
++    ggml_tensor* attn_qk_w = nullptr;  // fused Q+K when V has a different quant type
+     ggml_tensor* attn_output_w = nullptr;
+     ggml_tensor* attn_q_norm_w = nullptr; // Qwen3 per-head Q RMSNorm
+     ggml_tensor* attn_k_norm_w = nullptr;
+     ggml_tensor* ffn_norm_w = nullptr;
+     ggml_tensor* ffn_gate_w = nullptr;
+     ggml_tensor* ffn_up_w = nullptr;
++    ggml_tensor* ffn_gate_up_w = nullptr; // fused gate+up for single SwiGLU matmul
+     ggml_tensor* ffn_down_w = nullptr;
+ };
+ 
+@@ -287,6 +290,12 @@ struct qwen3_asr_context {
+     int cached_enc_T_chunk = 0;
+     int cached_enc_num_chunks = 0;
+     int cached_enc_T_chunk_out = 0;
++
++    // Persistent KV-bucketed decode graphs for fast Metal greedy decoding (1-step & K-step).
++    core_step_cache::Cache step1_cache;
++    core_step_cache::Cache kstep_cache;
++    int kstep = 0;
++    bool is_metal = false;
+ };
+ 
+ // ===========================================================================
+@@ -1247,8 +1256,10 @@ static ggml_cgraph* qwen3_asr_build_graph_llm_from_embeds(qwen3_asr_context* ctx
+ //
+ // Per layer, the new K/V are written into the persistent cache at positions
+ // [n_past, n_past+n_tokens) and attention reads from [0, n_past+n_tokens).
+-static ggml_cgraph* qwen3_asr_build_graph_llm_kv(qwen3_asr_context* ctx, int n_past, int n_tokens,
+-                                                 bool last_token_only = true, bool capture_hidden = false) {
++static ggml_tensor* qwen3_asr_build_llm_kv_body(qwen3_asr_context* ctx, ggml_context* ctx0, ggml_cgraph* gf,
++                                                ggml_tensor* cur, ggml_tensor* positions, ggml_tensor* causal_mask,
++                                                int n_past, int T, bool last_token_only, bool capture_hidden,
++                                                int fixed_kv_len = 0, ggml_tensor* kv_indices = nullptr) {
+     const auto& m = ctx->model;
+     const auto& hp = m.hparams;
+     const int d = (int)hp.llm_d_model;
+@@ -1259,44 +1270,6 @@ static ggml_cgraph* qwen3_asr_build_graph_llm_kv(qwen3_asr_context* ctx, int n_p
+     const float eps = hp.llm_rms_eps;
+     const float theta = hp.llm_rope_theta;
+     const float attn_scale = 1.0f / std::sqrt((float)hd);
+-    const int T = n_tokens;
+-    const int Lk = n_past + T; // total cache length after this call
+-
+-    GGML_ASSERT(ctx->kv_k && ctx->kv_v);
+-    GGML_ASSERT(Lk <= ctx->kv_max_ctx);
+-
+-    ggml_init_params ip = {
+-        /*mem_size=*/ctx->compute_meta.size(),
+-        /*mem_buffer=*/ctx->compute_meta.data(),
+-        /*no_alloc=*/true,
+-    };
+-    ggml_context* ctx0 = ggml_init(ip);
+-    ggml_cgraph* gf = ggml_new_graph_custom(ctx0, 16384, false);
+-
+-    ggml_tensor* embeds = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, d, T);
+-    ggml_set_name(embeds, "inputs_embeds");
+-    ggml_set_input(embeds);
+-
+-    ggml_tensor* positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, T);
+-    ggml_set_name(positions, "positions");
+-    ggml_set_input(positions);
+-
+-    // Only the prefill path (T > 1) needs the causal mask. Decode (T = 1)
+-    // uses ggml_flash_attn_ext with no mask — the single new query attends
+-    // to all cached keys including itself. If we always declared the mask
+-    // input, the scheduler would optimize it away on the decode path and
+-    // ggml_graph_get_tensor("causal_mask") would return null.
+-    //
+-    // For prefill we use flash_attn_ext too, which requires the mask to
+-    // be F16 (and contiguous, broadcast-compatible with Q's trailing dims).
+-    ggml_tensor* causal_mask = nullptr;
+-    if (T > 1) {
+-        causal_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, Lk, T);
+-        ggml_set_name(causal_mask, "causal_mask");
+-        ggml_set_input(causal_mask);
+-    }
+-
+-    ggml_tensor* cur = embeds;
+ 
+     core_attn::KvSelfAttnParams kvp = {
+         /*n_heads*/ n_q,
+@@ -1320,20 +1293,19 @@ static ggml_cgraph* qwen3_asr_build_graph_llm_kv(qwen3_asr_context* ctx, int n_p
+         ggml_tensor* x = ggml_rms_norm(ctx0, cur, eps);
+         x = ggml_mul(ctx0, x, b.attn_norm_w);
+ 
+-        // KV-cached GQA self-attention with Q/K norm — qwen3 is the only
+-        // backend currently passing non-null q_norm_w/k_norm_w to the
+-        // shared helper.
+         ggml_tensor* attn = core_attn::kv_self_attn(
+             ctx0, gf, x, b.attn_q_w, b.attn_k_w, b.attn_v_w, b.attn_output_w, b.attn_q_norm_w, b.attn_k_norm_w,
+-            positions, (T == 1) ? nullptr : causal_mask, ctx->kv_k_l[il], ctx->kv_v_l[il], /*il=*/0, n_past, kvp,
+-            b.attn_qkv_w); // per-layer cache tensor, so its layer index is 0
++            positions, causal_mask, ctx->kv_k_l[il], ctx->kv_v_l[il], /*il=*/0, n_past, kvp,
++            b.attn_qkv_w, fixed_kv_len, kv_indices, nullptr, nullptr, nullptr, nullptr, nullptr, b.attn_qk_w);
+         cur = ggml_add(ctx0, residual, attn);
+ 
+         // ---- FFN ----
+         residual = cur;
+         x = ggml_rms_norm(ctx0, cur, eps);
+         x = ggml_mul(ctx0, x, b.ffn_norm_w);
+-        ggml_tensor* mlp = core_ffn::swiglu(ctx0, x, b.ffn_gate_w, b.ffn_up_w, b.ffn_down_w);
++        ggml_tensor* mlp = b.ffn_gate_up_w
++                               ? ggml_mul_mat(ctx0, b.ffn_down_w, ggml_swiglu(ctx0, ggml_mul_mat(ctx0, b.ffn_gate_up_w, x)))
++                               : core_ffn::swiglu(ctx0, x, b.ffn_gate_w, b.ffn_up_w, b.ffn_down_w);
+         cur = ggml_add(ctx0, residual, mlp);
+     }
+ 
+@@ -1345,22 +1317,47 @@ static ggml_cgraph* qwen3_asr_build_graph_llm_kv(qwen3_asr_context* ctx, int n_p
+         ggml_set_output(cur);
+     }
+ 
+-    // Last-token-only lm_head (default): slice (d, T) → (d, 1) before
+-    // the big matmul. The autoregressive decode loop only ever needs the
+-    // next-token logits, so we save the (152064, 2048) matmul on T-1
+-    // columns.
+-    //
+-    // Forced-alignment mode (last_token_only=false) keeps all T columns
+-    // because the FA model needs the lm_head output at every position
+-    // where input == <|timestamp|>. The lm_head shape itself is read
+-    // from output_w (5000 for FA, vocab_size for ASR).
+     if (last_token_only && T > 1) {
+         cur = ggml_view_2d(ctx0, cur, d, 1, cur->nb[1], (size_t)(T - 1) * cur->nb[1]);
+     }
+-    cur = ggml_mul_mat(ctx0, m.llm.output_w, cur);
+-    // logits ne = (lm_head_dim, 1)        (decode / last-token mode)
+-    //         or (lm_head_dim, T)         (FA / full-T mode)
++    return ggml_mul_mat(ctx0, m.llm.output_w, cur);
++}
++
++static ggml_cgraph* qwen3_asr_build_graph_llm_kv(qwen3_asr_context* ctx, int n_past, int n_tokens,
++                                                 bool last_token_only = true, bool capture_hidden = false) {
++    const auto& hp = ctx->model.hparams;
++    const int d = (int)hp.llm_d_model;
++    const int T = n_tokens;
++    const int Lk = n_past + T; // total cache length after this call
++
++    GGML_ASSERT(ctx->kv_k && ctx->kv_v);
++    GGML_ASSERT(Lk <= ctx->kv_max_ctx);
++
++    ggml_init_params ip = {
++        /*mem_size=*/ctx->compute_meta.size(),
++        /*mem_buffer=*/ctx->compute_meta.data(),
++        /*no_alloc=*/true,
++    };
++    ggml_context* ctx0 = ggml_init(ip);
++    ggml_cgraph* gf = ggml_new_graph_custom(ctx0, 16384, false);
+ 
++    ggml_tensor* embeds = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, d, T);
++    ggml_set_name(embeds, "inputs_embeds");
++    ggml_set_input(embeds);
++
++    ggml_tensor* positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, T);
++    ggml_set_name(positions, "positions");
++    ggml_set_input(positions);
++
++    ggml_tensor* causal_mask = nullptr;
++    if (T > 1) {
++        causal_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, Lk, T);
++        ggml_set_name(causal_mask, "causal_mask");
++        ggml_set_input(causal_mask);
++    }
++
++    ggml_tensor* cur = qwen3_asr_build_llm_kv_body(ctx, ctx0, gf, embeds, positions, (T == 1) ? nullptr : causal_mask,
++                                                   n_past, T, last_token_only, capture_hidden);
+     ggml_set_name(cur, "logits");
+     ggml_build_forward_expand(gf, cur);
+     ggml_free(ctx0);
+@@ -1560,76 +1557,105 @@ extern "C" qwen3_asr_context* qwen3_asr_init_from_file(const char* path, qwen3_a
+         core_cpu_backend::set_n_threads(ctx->backend, ctx->n_threads);
+     }
+     ctx->view_kv = core_attn::view_kv_enabled(ctx->backend, "CRISPASR_QWEN3_VIEW_KV");
++    {
++        const char* bn = ggml_backend_name(ctx->backend);
++        ctx->is_metal = !core_cpu_backend::is_cpu(ctx->backend) && bn && std::strncmp(bn, "MTL", 3) == 0;
++        const char* ks_env = std::getenv("CRISPASR_QWEN3_KSTEP");
++        ctx->kstep = ks_env ? std::max(0, std::atoi(ks_env)) : 1;
++        const char* bw_env = std::getenv("CRISPASR_QWEN3_STEP_WIDTH");
++        const int bw = bw_env ? std::max(1, std::atoi(bw_env)) : 64;
++        ctx->step1_cache.enabled = ctx->is_metal && ctx->view_kv;
++        ctx->step1_cache.width = bw;
++        ctx->step1_cache.max_live = 16;
++        ctx->kstep_cache.enabled = ctx->is_metal && ctx->view_kv && ctx->kstep > 1;
++        ctx->kstep_cache.width = bw;
++        ctx->kstep_cache.max_live = 16;
++    }
+ 
+     if (!qwen3_asr_load_model(ctx->model, ctx->vocab, path, ctx->backend, ctx->backend_cpu)) {
+         qwen3_asr_free(ctx); // frees the backends this ctx already owns
+         return nullptr;
+     }
+ 
+-    // ---- Fuse Q+K+V weights for single-matmul LLM attention ----
+-    // PLAN #60d: type gate dropped May 2026 — concatenating along the
+-    // output axis is byte-concat for any row-wise quantized format
+-    // (Q4_K, Q4_0, Q5_K, Q8_0, ...) just as it is for F16/F32.
+-    // Each output row is a self-contained block group; no requantization.
+-    // Buffer allocation switched from CPU to default-backend buffer:
+-    // for Q-format weights on Metal the CPU-buffer path would pay a
+-    // backend-transfer cost per matmul. See LEARNINGS § "runtime
+-    // QKV/MLP fusion on row-wise quantized weights is just byte-concat".
++    // ---- Fuse Q+K+V (or Q+K when V quant differs, e.g. 1.7B Q4_K/Q6_K) AND gate+up ----
+     // Opt-out: CRISPASR_QWEN3_ASR_FUSED_QKV=0.
+     {
+         const char* fuse_env = getenv("CRISPASR_QWEN3_ASR_FUSED_QKV");
+         const bool fuse_enabled = (fuse_env == nullptr) || (atoi(fuse_env) != 0);
+-        auto& hp = ctx->model.hparams;
+         auto& blocks = ctx->model.llm.blocks;
+-        bool can_fuse =
+-            fuse_enabled && !blocks.empty() && blocks[0].attn_q_w && blocks[0].attn_k_w && blocks[0].attn_v_w;
+-        if (can_fuse) {
+-            const ggml_type t0 = blocks[0].attn_q_w->type;
++        if (fuse_enabled && !blocks.empty()) {
++            struct FuseJob {
++                std::vector<ggml_tensor*> src;
++                ggml_tensor** dst = nullptr;
++            };
++            std::vector<FuseJob> jobs;
++            size_t n_qkv = 0, n_qk = 0, n_gu = 0;
+             for (auto& b : blocks) {
+-                if (!b.attn_q_w || !b.attn_k_w || !b.attn_v_w || b.attn_q_w->type != t0 || b.attn_k_w->type != t0 ||
+-                    b.attn_v_w->type != t0 || b.attn_q_w->ne[0] != b.attn_k_w->ne[0] ||
+-                    b.attn_q_w->ne[0] != b.attn_v_w->ne[0]) {
+-                    can_fuse = false;
+-                    break;
++                if (b.attn_q_w && b.attn_k_w && b.attn_v_w &&
++                    b.attn_q_w->type == b.attn_k_w->type && b.attn_q_w->type == b.attn_v_w->type &&
++                    b.attn_q_w->ne[0] == b.attn_k_w->ne[0] && b.attn_q_w->ne[0] == b.attn_v_w->ne[0]) {
++                    jobs.push_back({{b.attn_q_w, b.attn_k_w, b.attn_v_w}, &b.attn_qkv_w});
++                    n_qkv++;
++                } else if (b.attn_q_w && b.attn_k_w &&
++                           b.attn_q_w->type == b.attn_k_w->type && b.attn_q_w->ne[0] == b.attn_k_w->ne[0]) {
++                    jobs.push_back({{b.attn_q_w, b.attn_k_w}, &b.attn_qk_w});
++                    n_qk++;
+                 }
+-            }
+-        }
+-        if (can_fuse) {
+-            int q_out = (int)blocks[0].attn_q_w->ne[1];
+-            int k_out = (int)blocks[0].attn_k_w->ne[1];
+-            int hidden = (int)blocks[0].attn_q_w->ne[0];
+-            int qkv_out = q_out + 2 * k_out;
+-            size_t fused_mem = ggml_tensor_overhead() * blocks.size() + 256;
+-            ggml_init_params fgp = {fused_mem, nullptr, true};
+-            ctx->fused_ctx = ggml_init(fgp);
+-            if (ctx->fused_ctx) {
+-                for (auto& b : blocks) {
+-                    b.attn_qkv_w = ggml_new_tensor_2d(ctx->fused_ctx, b.attn_q_w->type, hidden, qkv_out);
++                if (b.ffn_gate_w && b.ffn_up_w &&
++                    b.ffn_gate_w->type == b.ffn_up_w->type && b.ffn_gate_w->ne[0] == b.ffn_up_w->ne[0]) {
++                    jobs.push_back({{b.ffn_gate_w, b.ffn_up_w}, &b.ffn_gate_up_w});
++                    n_gu++;
+                 }
+-                ctx->fused_buf = ggml_backend_alloc_ctx_tensors_from_buft(
+-                    ctx->fused_ctx, ggml_backend_get_default_buffer_type(ctx->backend));
+-                if (ctx->fused_buf) {
+-                    for (auto& b : blocks) {
+-                        size_t qb = ggml_nbytes(b.attn_q_w), kb = ggml_nbytes(b.attn_k_w);
+-                        std::vector<uint8_t> tmp(qb + 2 * kb);
+-                        ggml_backend_tensor_get(b.attn_q_w, tmp.data(), 0, qb);
+-                        ggml_backend_tensor_get(b.attn_k_w, tmp.data() + qb, 0, kb);
+-                        ggml_backend_tensor_get(b.attn_v_w, tmp.data() + qb + kb, 0, kb);
+-                        ggml_backend_tensor_set(b.attn_qkv_w, tmp.data(), 0, tmp.size());
++            }
++            if (!jobs.empty()) {
++                size_t fused_mem = ggml_tensor_overhead() * jobs.size() + 512;
++                ggml_init_params fgp = {fused_mem, nullptr, true};
++                ctx->fused_ctx = ggml_init(fgp);
++                if (ctx->fused_ctx) {
++                    for (auto& j : jobs) {
++                        int64_t out_rows = 0;
++                        for (auto* t : j.src)
++                            out_rows += t->ne[1];
++                        *j.dst = ggml_new_tensor_2d(ctx->fused_ctx, j.src[0]->type, j.src[0]->ne[0], out_rows);
++                    }
++                    ctx->fused_buf = ggml_backend_alloc_ctx_tensors_from_buft(
++                        ctx->fused_ctx, ggml_backend_get_default_buffer_type(ctx->backend));
++                    if (ctx->fused_buf) {
++                        std::vector<uint8_t> tmp;
++                        for (auto& j : jobs) {
++                            size_t total = 0;
++                            for (auto* t : j.src)
++                                total += ggml_nbytes(t);
++                            tmp.resize(total);
++                            size_t off = 0;
++                            for (auto* t : j.src) {
++                                const size_t nb = ggml_nbytes(t);
++                                ggml_backend_tensor_get(t, tmp.data() + off, 0, nb);
++                                off += nb;
++                            }
++                            ggml_backend_tensor_set(*j.dst, tmp.data(), 0, total);
++                        }
++                        if (params.verbosity >= 1)
++                            fprintf(stderr, "qwen3_asr: fused %zu QKV, %zu QK, %zu gate+up across %zu LLM layers\n",
++                                    n_qkv, n_qk, n_gu, blocks.size());
++                    } else {
++                        ggml_free(ctx->fused_ctx);
++                        ctx->fused_ctx = nullptr;
++                        for (auto& j : jobs)
++                            *j.dst = nullptr;
+                     }
+-                    if (params.verbosity >= 1)
+-                        fprintf(stderr, "qwen3_asr: fused QKV for %zu LLM layers (%d+%d+%d→%d, type=%s)\n",
+-                                blocks.size(), q_out, k_out, k_out, qkv_out, ggml_type_name(blocks[0].attn_q_w->type));
+-                } else {
+-                    ggml_free(ctx->fused_ctx);
+-                    ctx->fused_ctx = nullptr;
+-                    for (auto& b : blocks)
+-                        b.attn_qkv_w = nullptr;
+                 }
+             }
+         }
+     }
+ 
++    // Eagerly initialize crisp_audio + KV cache on GPU so the first utterance
++    // pays zero lazy audio-reload / KV-allocation stall.
++    if (ctx->is_metal && !ctx->model.hparams.raon_speech) {
++        (void)qwen3_asr_get_audio(ctx);
++        (void)qwen3_asr_kv_init(ctx, 4096);
++    }
++
+     // Create the backend scheduler once with the worst-case node budget.
+     // All compute functions reuse this scheduler via ggml_backend_sched_reset().
+     {
+@@ -1660,6 +1686,8 @@ extern "C" void qwen3_asr_free(qwen3_asr_context* ctx) {
+     }
+     if (ctx->sched)
+         ggml_backend_sched_free(ctx->sched);
++    ctx->step1_cache.clear();
++    ctx->kstep_cache.clear();
+     if (ctx->fused_buf)
+         ggml_backend_buffer_free(ctx->fused_buf);
+     if (ctx->fused_ctx)
+@@ -2059,6 +2087,8 @@ extern "C" bool qwen3_asr_kv_init(qwen3_asr_context* ctx, int max_ctx) {
+         // Grow: a long-audio prompt (unchunked 145 s ≈ 1.9k tokens; longer
+         // clips scale linearly) can exceed the capacity a previous shorter
+         // call allocated. Free and reallocate below at the new size.
++        ctx->step1_cache.clear();
++        ctx->kstep_cache.clear();
+         ggml_backend_buffer_free(ctx->kv_buf);
+         ggml_free(ctx->kv_ctx);
+         ctx->kv_buf = nullptr;
+@@ -2220,6 +2250,99 @@ extern "C" float* qwen3_asr_run_llm_kv(qwen3_asr_context* ctx, const float* inpu
+     return result;
+ }
+ 
++extern "C" bool qwen3_asr_greedy_decode(qwen3_asr_context* ctx, int32_t first_token, int initial_n_past,
++                                        int max_new_tokens, int32_t eos_id, int32_t* out_tokens, int* out_n_tokens) {
++    if (!ctx || !out_tokens || !out_n_tokens || max_new_tokens <= 0 || !ctx->kv_k)
++        return false;
++    if (!ctx->step1_cache.enabled || ctx->model.hparams.raon_speech || !ctx->model.llm.token_embd_w)
++        return false;
++
++    int count = 0;
++    out_tokens[count++] = first_token;
++    if (first_token == eos_id || count >= max_new_tokens) {
++        *out_n_tokens = count;
++        return true;
++    }
++
++    auto build_chained = [&](ggml_context* g, int K, int lk) -> ggml_cgraph* {
++        const size_t n_nodes = (size_t)K * 1500 + 256;
++        ggml_cgraph* gf = ggml_new_graph_custom(g, n_nodes, false);
++        ggml_tensor* tok = ggml_new_tensor_1d(g, GGML_TYPE_I32, 1);
++        ggml_set_name(tok, "tok0");
++        ggml_set_input(tok);
++        for (int j = 0; j < K; j++) {
++            ggml_tensor* pos = ggml_new_tensor_1d(g, GGML_TYPE_I32, 1);
++            ggml_format_name(pos, "pos_%d", j);
++            ggml_set_input(pos);
++            ggml_tensor* mask = ggml_new_tensor_2d(g, GGML_TYPE_F16, lk, 1);
++            ggml_format_name(mask, "mask_%d", j);
++            ggml_set_input(mask);
++            ggml_tensor* cur = ggml_get_rows(g, ctx->model.llm.token_embd_w, tok);
++            ggml_tensor* logits = qwen3_asr_build_llm_kv_body(ctx, g, gf, cur, pos, mask, 0, 1, true, false, lk, pos);
++            tok = ggml_argmax(g, logits);
++            ggml_format_name(tok, "tok_%d", j);
++            ggml_set_output(tok);
++            ggml_build_forward_expand(gf, tok);
++        }
++        return gf;
++    };
++
++    int n_past = initial_n_past;
++    std::vector<ggml_fp16_t> mask_buf;
++    const int K_cfg = ctx->kstep_cache.enabled ? ctx->kstep : 1;
++
++    while (count < max_new_tokens && out_tokens[count - 1] != eos_id) {
++        const int remaining = max_new_tokens - count;
++        const int room = ctx->kv_max_ctx - n_past;
++        if (room <= 0)
++            break;
++        const bool use_k = (K_cfg > 1 && remaining >= K_cfg && room >= K_cfg && ctx->kstep_cache.enabled);
++        const int K = use_k ? K_cfg : 1;
++        auto& cache = use_k ? ctx->kstep_cache : ctx->step1_cache;
++        const size_t n_nodes = (size_t)K * 1500 + 256;
++
++        core_step_cache::Entry* e = cache.get_or_build(
++            ctx->backend, n_past + K, ctx->kv_max_ctx, n_nodes, "qwen3_asr",
++            [&](ggml_context* g, int lk) { return build_chained(g, K, lk); });
++        if (!e || !ggml_gallocr_alloc_graph(e->galloc, e->graph)) {
++            if (use_k)
++                continue; // retry with step1_cache
++            return false;
++        }
++
++        const int32_t seed_tok = out_tokens[count - 1];
++        ggml_backend_tensor_set(ggml_graph_get_tensor(e->graph, "tok0"), &seed_tok, 0, sizeof(int32_t));
++        for (int j = 0; j < K; j++) {
++            char nm[32];
++            const int32_t p = n_past + j;
++            snprintf(nm, sizeof(nm), "pos_%d", j);
++            ggml_backend_tensor_set(ggml_graph_get_tensor(e->graph, nm), &p, 0, sizeof(int32_t));
++            core_step_cache::fill_decode_mask(mask_buf, p, e->lk);
++            snprintf(nm, sizeof(nm), "mask_%d", j);
++            ggml_backend_tensor_set(ggml_graph_get_tensor(e->graph, nm), mask_buf.data(), 0,
++                                    mask_buf.size() * sizeof(ggml_fp16_t));
++        }
++
++        if (ggml_backend_graph_compute(ctx->backend, e->graph) != GGML_STATUS_SUCCESS)
++            return false;
++
++        for (int j = 0; j < K && count < max_new_tokens; j++) {
++            char nm[32];
++            snprintf(nm, sizeof(nm), "tok_%d", j);
++            int32_t next_tok = eos_id;
++            ggml_backend_tensor_get(ggml_graph_get_tensor(e->graph, nm), &next_tok, 0, sizeof(int32_t));
++            out_tokens[count++] = next_tok;
++            n_past++;
++            if (next_tok == eos_id)
++                break;
++        }
++    }
++
++    ctx->kv_n_used = n_past;
++    *out_n_tokens = count;
++    return true;
++}
++
+ extern "C" float* qwen3_asr_embed_tokens(qwen3_asr_context* ctx, const int32_t* input_ids, int n_tokens) {
+     if (!ctx || !input_ids || n_tokens <= 0)
+         return nullptr;
+diff --git a/src/qwen3_asr.h b/src/qwen3_asr.h
+index 1465ff63..5eaa24e4 100644
+--- a/src/qwen3_asr.h
++++ b/src/qwen3_asr.h
+@@ -137,6 +137,14 @@ void qwen3_asr_kv_reset(struct qwen3_asr_context* ctx);
+ float* qwen3_asr_run_llm_kv(struct qwen3_asr_context* ctx, const float* inputs_embeds, int n_tokens, int n_past,
+                             int* out_n_tokens, int* out_vocab_size);
+ 
++// Fast greedy decode using persistent KV-bucketed graphs and in-graph GPU argmax.
++// Starts from `first_token` (already predicted by prefill) at `initial_n_past` and
++// appends generated token IDs into `out_tokens` (capacity >= max_new_tokens), setting
++// `*out_n_tokens`. Returns false if the cached backend path is unavailable so the caller
++// can fall back to the generic per-step decode loop.
++bool qwen3_asr_greedy_decode(struct qwen3_asr_context* ctx, int32_t first_token, int initial_n_past,
++                             int max_new_tokens, int32_t eos_id, int32_t* out_tokens, int* out_n_tokens);
++
+ // ---- Forced-alignment API (Qwen3-ForcedAligner-0.6B) ----------------------
+ //
+ // The Qwen3-ForcedAligner-0.6B variant has the same architecture as

@@ -17,15 +17,13 @@ enum HUDRegression {
       let clip = view.layer!.sublayers!.first!
       let fill = clip.sublayers!.first!
       let advance = fill.animation(forKey: "processing-advance") as! CABasicAnimation
-      let sweep = fill.sublayers!.first!.animation(forKey: "processing-sweep") as! CABasicAnimation
+      precondition(fill.sublayers?.isEmpty != false, "Progress must have no glow or sheen overlay")
       precondition(view.subviews.isEmpty && panel.frame == frame, "No spinner/text or layout shift")
       precondition(fill.anchorPoint.x == 0 && fill.position.x == 0)
       precondition(fill.cornerRadius == 0, "The moving progress edge must be a vertical line")
       precondition(advance.keyPath == "bounds.size.width" && !advance.autoreverses && advance.repeatCount == 0)
       precondition((advance.fromValue as! CGFloat) < (advance.toValue as! CGFloat))
       precondition(fill.bounds.width < clip.bounds.width && clip.bounds.contains(fill.frame))
-      precondition(sweep.keyPath == "position.x" && !sweep.autoreverses)
-      precondition((sweep.fromValue as! CGFloat) < (sweep.toValue as! CGFloat))
       precondition(panel.accessibilityLabel() == (title == "准备中" ? "麦克风启动中" : title))
       if title == "识别中" {
         var previous: CGFloat = 0
@@ -68,6 +66,34 @@ enum HUDRegression {
         if title == "识别中" { try snapshot(panel.contentView!, named: latched ? "recording-tap" : "recording-hold") }
       }
     }
+    hud.showRecording()
+    RunLoop.current.run(until: Date().addingTimeInterval(0.03))
+    let waves = panel.contentView!.layer!.sublayers!.filter { $0.name == "recording-wave" }
+    for level in [1.0, 0.15, 0.85, 0.0, 0.7, 0.3] {
+      hud.setLevel(level)
+      for wave in waves {
+        precondition(abs(wave.frame.midY - frame.height / 2) < 0.01)
+        precondition(wave.bounds.height >= 4 && wave.bounds.height <= frame.height - 7)
+        precondition(panel.contentView!.bounds.contains(wave.frame))
+        precondition(wave.animationKeys()?.isEmpty != false, "Original waveform must not add animation lag")
+      }
+    }
+    hud.setLevel(0)
+    precondition(waves.allSatisfy { $0.bounds.height == 4 }, "Silence must settle immediately")
+    hud.setLevel(0.5)
+    let firstHeights = waves.map { $0.bounds.height }
+    hud.setLevel(0)
+    hud.setLevel(0.5)
+    precondition(waves.map { $0.bounds.height } == firstHeights, "Silence must reset the original waveform phase")
+    for invalid in [Double.nan, .infinity, -.infinity, -1] {
+      hud.setLevel(invalid)
+      precondition(waves.allSatisfy { $0.bounds.height == 4 && $0.opacity.isFinite })
+    }
+    hud.showProcessing()
+    let oldHeights = waves.map { $0.bounds.height }
+    hud.setLevel(1)
+    precondition(waves.map { $0.bounds.height } == oldHeights, "State changes must detach recording bars")
+
     for (show, label) in [(hud.showComplete, "已完成"), (hud.showCopied, "已复制，未自动写入，请手动粘贴"),
                            (hud.showError, "处理失败")] {
       hud.showProcessing()
@@ -93,9 +119,106 @@ enum HUDRegression {
       RunLoop.current.run(until: Date().addingTimeInterval(1.3))
       precondition(panel.isVisible, "An older terminal-state timer must not hide new processing")
     }
+
+    hud.showRecording(latched: false)
+    precondition(!hud.isLivePreviewVisible, "Live preview stays hidden until speech arrives")
+    hud.updateLiveTranscript(confirmed: "第一句已经确认，", draft: "第二句正在实时更新中")
+    precondition(hud.isLivePreviewVisible, "Live preview shows when transcript is non-empty")
+    precondition(hud.livePreviewText == "第一句已经确认，第二句正在实时更新中")
+    let previewPanel = NSApplication.shared.windows.first { $0 is NSPanel && $0.isVisible && $0 !== panel }!
+    precondition(previewPanel.frame.minY >= panel.frame.maxY + 8, "Live preview must float cleanly above recording pill")
+    precondition(previewPanel.accessibilityLabel()?.contains("实时识别") == true)
+    try snapshot(previewPanel.contentView!, named: "live-preview")
+    hud.showRecording(latched: true)
+    precondition(hud.isLivePreviewVisible, "Switching hold to latched must preserve active live preview")
+    hud.showProcessing()
+    precondition(hud.isLivePreviewVisible, "Brief finalization keeps live preview steady without blinking")
+    hud.updateLiveTranscript(confirmed: "Hello", draft: "world")
+    precondition(hud.livePreviewText == "Hello world", "ASCII boundary between confirmed and draft adds space")
+
+    // Cursor/input-anchored placement: above anchor normally, flips below near top screen edge.
+    let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+    let midAnchor = NSRect(x: visible.midX, y: visible.midY, width: 2, height: 20)
+    hud.updateLiveTranscript(confirmed: "光标附近预览", draft: "测试", anchorRect: midAnchor)
+    let midFrame = hud.livePreviewFrameForTesting
+    precondition(midFrame.minY >= midAnchor.maxY + 10, "Anchored preview places above mid-screen caret")
+    precondition(visible.contains(midFrame), "Anchored preview stays clamped inside visible screen")
+
+    let topAnchor = NSRect(x: visible.minX + 4, y: visible.maxY - 22, width: 2, height: 18)
+    hud.updateLiveTranscript(confirmed: "顶部地址栏附近", draft: "自动下翻", anchorRect: topAnchor)
+    let topFrame = hud.livePreviewFrameForTesting
+    precondition(topFrame.maxY <= topAnchor.minY - 8, "Anchored preview flips below caret near top edge")
+    precondition(topFrame.minX >= visible.minX + 14, "Anchored preview clamps away from left screen edge")
+
+    hud.showComplete()
+    precondition(!hud.isLivePreviewVisible, "Completion hides live preview")
+    hud.showRecording()
+    hud.updateLiveTranscript(confirmed: "测试", draft: "")
+    precondition(hud.isLivePreviewVisible)
+    hud.updateLiveTranscript(confirmed: " ", draft: " ")
+    precondition(!hud.isLivePreviewVisible, "Empty transcript hides live preview")
+    hud.updateLiveTranscript(confirmed: "错误测试", draft: "")
+    hud.showError()
+    precondition(!hud.isLivePreviewVisible, "Error hides live preview")
+
+    // Long showNotice must clamp cleanly inside screen bounds.
+    hud.showNotice(String(repeating: "这是一条非常长的状态提示消息用于检查屏幕宽度裁切与省略号展示", count: 6))
+    precondition(panel.frame.width <= visible.width - 40, "Long notice pill must clamp within visible screen width")
+
+    // Very long live preview must trim oldest leading text so the newest tail remains visible.
+    hud.showRecording()
+    hud.updateLiveTranscript(
+      confirmed: String(repeating: "这是很长很长的历史确认语音片段内容用于触发三行高度裁剪保护。", count: 8),
+      draft: "最新尾部关键字XYZ"
+    )
+    precondition(hud.livePreviewText.contains("最新尾部关键字XYZ"), "Live preview overflow must keep newest tail visible")
+    hud.hide()
+
+    // Recording pill with capture mode badge widens cleanly without overlapping waveform bars.
+    hud.showRecording(latched: false, modeBadge: "近场聚焦")
+    hud.setLevel(0.65)
+    let badgeView = panel.contentView!
+    let badgeField = badgeView.subviews.compactMap { $0 as? NSTextField }.first!
+    precondition(badgeView.bounds.width > frame.width + 30, "Mode badge should widen recording pill cleanly")
+    precondition(badgeView.bounds.contains(badgeField.frame), "Mode badge label must fit inside widened pill")
+    precondition(badgeField.intrinsicContentSize.width <= badgeField.bounds.width, "Mode badge text must never truncate with ellipsis")
+    precondition(badgeField.stringValue == "近场聚焦", "Mode badge displays exact short label")
+    precondition(panel.accessibilityLabel()?.contains("近场聚焦") == true, "Accessibility label includes active capture mode")
+    let badgeWaves = badgeView.layer!.sublayers!.filter { $0.name == "recording-wave" }
+    precondition(badgeWaves.allSatisfy { $0.frame.maxX < badgeField.frame.minX - 6 }, "Waveform bars must never collide with mode badge")
+    try snapshot(badgeView, named: "recording-nearfield")
+    hud.hide()
+
+    // 100-cycle HUD endurance: repeated recording -> 20x live preview updates -> processing -> terminal/hide
+    for cycle in 0..<100 {
+      hud.showRecording(latched: cycle % 2 == 0)
+      for step in 0..<20 {
+        hud.setLevel(Double((cycle + step) % 10) / 10.0)
+        hud.updateLiveTranscript(
+          confirmed: step >= 10 ? "第\(cycle)轮确认文本" : "",
+          draft: "实时草稿第\(step)步",
+          anchorRect: step % 5 == 0 ? midAnchor : nil
+        )
+      }
+      precondition(hud.isLivePreviewVisible, "cycle \(cycle): live preview must stay visible after 20 updates")
+      if let previewContent = previewPanel.contentView {
+        precondition(previewContent.subviews.count <= 4, "cycle \(cycle): preview subviews must not accumulate")
+      }
+      hud.showProcessing()
+      switch cycle % 3 {
+      case 0: hud.showComplete()
+      case 1: hud.showError()
+      default: hud.hide()
+      }
+      precondition(!hud.isLivePreviewVisible, "cycle \(cycle): terminal state must hide live preview")
+    }
+    let panelCount = NSApplication.shared.windows.filter { $0 is NSPanel }.count
+    precondition(panelCount <= 2, "100 HUD cycles must not leak NSPanels (found \(panelCount))")
+
     hud.hide()
     precondition(!panel.isVisible && panel.contentView == nil, "Hidden HUD must release all animation layers")
-    print("PASS: one-way waiting fill, no premature completion, compact recording marks and state cleanup")
+    precondition(!hud.isLivePreviewVisible, "Hidden HUD must also dismiss live preview")
+    print("PASS: original responsive waveform, live subtitle preview, plain one-way progress without glow, 100-cycle HUD endurance and state cleanup")
   }
 
   @MainActor @discardableResult

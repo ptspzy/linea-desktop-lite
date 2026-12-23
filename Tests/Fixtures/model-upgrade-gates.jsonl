@@ -1,0 +1,2 @@
+{"audio":"spoken-decimal.wav","reference":"数值是3.14159263","category":"number","required_terms":["3.14159263"],"forbidden_terms":["三点一四一五九二六三","3.141592630"]}
+{"audio":"developer-branch.wav","reference":"分支是dev/1.1","category":"developer-term","required_terms":["dev/1.1"],"forbidden_terms":["D.E.V.一点一","dev/1.10"]}
