@@ -1,204 +1,192 @@
-# Linea Desktop Lite
+<div align="center">
+  <img src="Design/AppIcon.png" alt="Linea Desktop Lite" width="96" height="96" />
+  <h1>Linea Desktop Lite</h1>
+  <p><strong>Minimal, local-first macOS voice dictation — multi-engine offline ASR, resumable mirror downloads, and native macOS 26 Liquid Glass UI.</strong></p>
 
-Minimal macOS menu bar dictation app extracted from the Linea idea for open source.
+  <p>
+    <a href="https://github.com/ptspzy/linea-desktop-lite/actions/workflows/ci.yml"><img src="https://github.com/ptspzy/linea-desktop-lite/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <img src="https://img.shields.io/badge/macOS-13.0%2B-1D1C1A?style=flat" alt="macOS 13.0+" />
+    <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20%26%20Intel-1D1C1A?style=flat" alt="Universal Binary" />
+    <img src="https://img.shields.io/badge/Swift-6%20Strict-F05138?style=flat" alt="Swift 6" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-1D7A66?style=flat" alt="Apache-2.0 License" /></a>
+  </p>
 
-## Scope
+  <p>
+    <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="SECURITY.md">Security</a> · <a href="CHANGELOG.md">Changelog</a>
+  </p>
+</div>
 
-Included:
+---
 
-- Native macOS microphone capture.
-- Ten-minute recording safety limit and stale temporary-audio cleanup.
-- Failed recordings can be retried locally for ten minutes, then are deleted; successful recordings are removed immediately.
-- Silence-aware segmentation around 40 seconds with overlap and an eight-second minimum tail.
-- Rejection of pathological repeated ASR output before cursor insertion or history storage.
-- Qwen3-ASR 0.6B Q4_K local speech recognition for zh-CN.
-- Native automatic punctuation and local format-only paragraph/list formatting.
-- Exact spoken Chinese decimals and clear coding-number contexts use Arabic numerals; ambiguous prose,
-  idioms, time expressions, and detected code/paths are preserved. Fractional zeros are not rounded away.
-- Explicit branch/version dictation such as `dev/一点一`, `dev斜杠一点一` and `v一点二点三`
-  becomes `dev/1.1`, `dev/1.1` and `v1.2.3`. Arbitrary Chinese filenames and quoted literals stay unchanged.
-- Consecutive spoken ordinals create numbered lines without requiring an announced item count.
-  Distinct `换行` / `换段` commands between phrases insert line / paragraph breaks; existing breaks and fenced code survive.
-  Terminal apps stay single-line and do not execute layout commands.
-- Choose right `Option`, right `Control`, right `Command`, or an exclusive custom modifier/key combination; tap to start/stop or hold for push-to-talk. Escape cancels recording or pending output.
-- Linea-style floating waveform while recording and processing.
-- Paste completed dictation at the current keyboard cursor, even when the editor does not expose AX focus metadata or the cursor moved during recording. Accessibility permission, released modifiers, and secure-input/password-field checks still apply. Retrying an older failed recording remains copy-only. A dispatched paste is not claimed as confirmed insertion.
-- Restore the previous clipboard after automatic paste without overwriting newer clipboard changes.
-- Searchable local transcript history, full-text preview, copy/correction/delete actions, and a compact 16-week activity graph. Counts describe retained records, not lifetime usage; the menu bar shows today's retained count.
-- History retention of up to 500 records by default, with explicit 7/30/90-day options. Shortening retention or clearing history requires confirmation.
-- One active workspace vocabulary and explicit personal mistake-to-correction pairs for local product and technical terms. No training or cloud correction is performed.
-- Canonical vocabulary also biases local Qwen recognition, including CLI retries: at most 64 unique
-  terms / 1,024 UTF-8 bytes, with personal terms before workspace and built-in terms. Invalid prompt
-  delimiters are excluded. This is a recognition hint, not a guarantee or model fine-tuning.
-- Local diagnostics for capture readiness, model readiness, segmentation, retries, timings, permissions, OS and architecture without transcript or audio data.
-- Opt-in manual HTTPS version checks and verified installer downloads; models remain separate.
+## Overview
 
-Not included:
+**Linea Desktop Lite** is a native Swift (`AppKit` + `SwiftUI`) menu-bar dictation tool for macOS. Press or hold a global hotkey anywhere on your Mac, speak naturally in Chinese, English, or mixed technical speech, and watch clean text land directly at your cursor — powered 100% locally by the bundled [CrispASR](https://github.com/CrispStrobe/CrispASR) native runtime with Metal acceleration.
 
-- Accounts, activation codes, payments, telemetry, automatic installation, or remote speech APIs.
-- Bundled ASR model, Python sidecars, benchmarks, audio archive, or agents.
-- Remote mic, cloud correction, windows, editors, or insight pages.
+No accounts. No telemetry. No subscriptions. No bundled gigabyte model weights in the app binary.
+
+### Screenshots
+
+<table>
+  <tr>
+    <td><img src="docs/screenshots/voice-input-light.png" alt="Voice Input (Light)" /></td>
+    <td><img src="docs/screenshots/model-engine-light.png" alt="Model Engine (Light)" /></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/history-insights-light.png" alt="History & Insights (Light)" /></td>
+    <td><img src="docs/screenshots/voice-input-dark.png" alt="Voice Input (Dark)" /></td>
+  </tr>
+</table>
+
+---
+
+## Key Features
+
+- **4 Local ASR Engines Side by Side**: Download, switch, and hot-reload verified local models directly in-app (`SenseVoice-Small`, `Whisper-Large-v3-Turbo`, `Qwen3-ASR 0.6B`, `Qwen3-ASR 1.7B`) with optional offline `.gguf`/`.bin` import.
+- **Resumable Mirror Downloads with SHA-256 Verification**: Streaming downloads with HTTP `Range` resume, built-in domestic accelerator (`HF-Mirror`), official `HuggingFace`, and custom team/intranet mirror URLs (flat directory or `{repo}/{revision}/{filename}` templates). Every file is verified against pinned byte count and `SHA-256` before atomic install.
+- **Team Distribution Ready (`team-config.json`)**: Pre-configure company brand name, intranet model mirror, default ASR profile, manual update manifest URL, and optional LLM defaults without overriding existing user preferences.
+- **Native macOS 26 Liquid Glass + Warm Paper Editorial UI**: Uses native `NavigationSplitView` floating sidebar, unified toolbar, and `GlassEffectContainer` controls on macOS 26 (Tahoe), with clean macOS 13–25 native fallbacks and silent menu-bar residency.
+- **Low-Latency Capture & Real-Time Subtitles**: Selectable audio inputs (System Default, Built-in Mic Preferred to avoid Bluetooth HFP latency, or specific hardware), 3 capture modes (`Near-Field Focus` with macOS VPIO, `Soft-Gate Only`, `Standard`), live two-tone floating subtitle preview, silence-aware segmentation, and 10-minute local retry for failed recordings.
+- **Developer-Friendly Text Pipeline**: Native punctuation, 0 ms Pangu CJK-Latin spacing, spoken branch/version formatting (`dev/1.1`, `v1.2.3`), numbered list formatting, visual personal vocabulary CRUD, workspace scanner (`.linea-vocabulary.json` + Git branch hotwords), two-layer pinyin/Latin phonetic matching, and 0 ms exact-utterance quick phrases (`quick-phrases.json`).
+- **Opt-In LLM Polish & Voice-to-Edit (Disabled by Default)**: Works with local `Ollama` (`qwen2.5:3b` recommended), `LM Studio`, or any HTTPS OpenAI-compatible endpoint. API keys stay strictly in macOS Keychain, system prompts are customizable with presets, and timeouts fall back silently to local ASR output.
+- **Cursor-Safe Delivery & Local Insights**: Direct Accessibility insertion on native Apple text views (zero clipboard mutation), transient `Cmd+V` fallback with automatic clipboard restore elsewhere, password-field skipping, searchable history, and a 16-week activity graph.
+
+---
+
+## Supported Local ASR Models
+
+Model weights are downloaded on demand into `~/Library/Application Support/Linea Lite/models/` and are never bundled inside `.app` or `.dmg` packages.
+
+| Engine | Default Variant | Size | Backend | Native Hotwords | Best For |
+| --- | --- | --- | --- | --- | --- |
+| **SenseVoice-Small** | `Q4_K` / `Q8_0` (`.gguf`) | ~129 MiB | `sensevoice` | — | Ultra-fast, low-memory machines |
+| **Whisper-Large-v3-Turbo** | `Q5_0` / `Q8_0` (`.bin`) | ~547 MiB | `whisper` | Prompt bias | Multilingual dictation + GPU acceleration |
+| **Qwen3-ASR 0.6B** | `Q4_K` / `imatrix` / `Q8_0` (`.gguf`) | ~638 MiB | `qwen3` | Yes | Balanced daily Chinese/English technical dictation (recommended) |
+| **Qwen3-ASR 1.7B** | `Q4_K` / `imatrix` / `Q5_K` / `Q8_0` (`.gguf`) | ~1.50 GiB | `qwen3` | Yes | Flagship accuracy for long sentences and dense terminology |
+
+---
 
 ## Requirements
 
-- macOS 13.0 or newer on Apple Silicon or Intel.
-- Xcode command line tools and CMake to build the pinned [CrispASR](https://github.com/CrispStrobe/CrispASR) runtime.
+- **macOS 13.0 (Ventura) or newer** on Apple Silicon (`arm64`) or Intel (`x86_64`).
+  - macOS 26 (Tahoe) unlocks native Liquid Glass floating sidebar, toolbar, and interactive capture controls.
+- To build from source: **Xcode Command Line Tools** and **CMake** (`brew install cmake`).
 
-## Build
+---
+
+## Quick Start (Build from Source)
 
 ```bash
+git clone https://github.com/ptspzy/linea-desktop-lite.git
+cd linea-desktop-lite
+
+# 1. Build the pinned CrispASR native runtime for your architecture (one-time)
 make runtime-$(uname -m)
-make build
-```
 
-The app bundle is written to:
-
-```text
-build/Linea Lite.app
-```
-
-## Run
-
-```bash
+# 2. Build and launch build/Linea Lite.app
 make run
 ```
 
-Linea guides first-run setup in order: choose the separately supplied
-`qwen3-asr-0.6b-q4_k.gguf` model (about 602 MiB), allow microphone access, then allow Accessibility.
-The app verifies the model's exact size
-and SHA-256 before moving it to `~/Library/Application Support/Linea Lite/models/`; an invalid model
-is rejected without removing the selected file. The app and DMG do not contain the model.
-Recognition remains local and uses Qwen only.
-Accessibility permission is needed for shortcut detection and automatic paste. Once it is enabled, Linea starts listening without a restart.
-Transcript text, time, duration, and target-app name are stored locally in `~/Library/Application Support/Linea Lite/history.json`.
-Unreadable history is moved to a private `history-corrupt-*.json` backup before new entries are saved.
-Existing array-format history is migrated without dropping entries. New history writes include the retention policy.
-Explicitly clearing all history also deletes its corrupt-file backups. Personal vocabulary is stored separately in
-`~/Library/Application Support/Linea Lite/personal-vocabulary.json` with owner-only file permissions.
-Failed audio is held only in private temporary files; quitting deletes held retries. After a crash, stale files
-are removed on the next launch. History and vocabulary are local plaintext, not an encrypted vault.
+On first launch without an installed model, Linea Lite opens directly to **Model Engine**:
 
-Choose a workspace from the menu to preserve its folder name, npm package name, and direct dependency names. For explicit recognition corrections, add `.linea-vocabulary.json` at the workspace root:
+1. Choose a download mirror (**HF-Mirror**, **HuggingFace**, or **Custom Team Mirror**) or click **Local Import…**.
+2. Download your preferred ASR model — integrity is verified via exact size + `SHA-256`.
+3. Grant **Microphone** and **Accessibility** permissions when prompted.
+4. Tap or hold **Right Option** (customizable) to dictate anywhere on macOS.
+
+---
+
+## Team Distribution (`team-config.json`)
+
+For internal company or team rollouts, drop a `team-config.json` into `Resources/` before running `make package` (or deploy it to `~/Library/Application Support/Linea Lite/team-config.json`). See [examples/team-config.example.json](examples/team-config.example.json):
+
+```json
+{
+  "teamName": "Acme Engineering Voice",
+  "defaultMirror": "custom",
+  "customMirrorBaseURL": "https://models.company.internal/linea-models/",
+  "defaultModelProfile": "qwen3-asr-0.6b",
+  "updateManifestURL": "https://releases.company.internal/linea/update.json",
+  "defaultLLMBaseURL": "http://127.0.0.1:11434/v1",
+  "defaultLLMModel": "qwen2.5:3b"
+}
+```
+
+- `customMirrorBaseURL` supports either a flat directory URL (e.g. `http://192.168.1.10/models/`) or URL templates containing `{repo}`, `{revision}`, `{filename}`, `{profile}`.
+- Both HTTPS and RFC1918 / `.local` / `.internal` intranet HTTP mirrors are supported (`NSAllowsLocalNetworking` enabled in `Info.plist`; public internet hosts strictly require HTTPS).
+- `Resources/team-config.json` is `.gitignore`d so private team settings are never accidentally committed.
+
+### Workspace Vocabulary (`.linea-vocabulary.json`)
+
+Select a project folder in **Vocabulary & Phrases** to index package/dependency names and load explicit team terms from `.linea-vocabulary.json` at the repo root (see [examples/linea-vocabulary.example.json](examples/linea-vocabulary.example.json)):
 
 ```json
 {
   "terms": [
-    { "canonical": "Typeless", "aliases": ["Tablas"] },
-    { "canonical": "Qwen3-ASR", "aliases": ["千问三 ASR"] }
+    { "canonical": "Qwen3-ASR", "aliases": ["千问三 ASR"] },
+    { "canonical": "Liquid Glass", "aliases": ["液态玻璃", "水玻璃"] }
   ]
 }
 ```
 
-Only the listed aliases and canonical capitalization are corrected; audio and workspace files remain local.
+---
 
-## Test
-
-```bash
-make test
-make test-quality
-make test-quality-corpus
-make test-menu
-make test-hud
-```
-
-`make test` runs optimized Swift checks with compiler warnings and complete concurrency violations treated as errors,
-including failure recovery, history migration, numbered text, shortcut states, and offline update transport tests. `make coverage`
-enforces at least 70% line coverage across the testable core. `make test-quality`
-silently replays short speech, developer branch, list, paragraph and controlled long-audio fixtures
-through the production segmentation/recognition/merge pipeline and enforces CER and required
-developer terms; it never plays the audio. The model must already be installed, or supplied through
-`LINEA_MODEL_PATH`.
-
-`make test-quality-corpus` additionally replays the previous Linea installation's local human voice
-corpus when it exists, enforcing average and worst-case CER regression limits. Those personal recordings
-remain outside this repository and are never packaged.
-
-`make test-menu` verifies native AppKit layout and interactions in light/dark appearances at multiple widths,
-and writes synthetic screenshots to `build/menu-snapshots`. No personal history is loaded by these checks.
-`make test-hud` checks the one-way waiting fill, recording marker spacing, state transitions, and cancellation
-of stale hide timers; its synthetic screenshot is written to `build/hud-snapshots`.
-For interactive tests, `make ui-test-build` builds a separate, compile-time-instrumented app. Launch it with
-`--ui-test-directory /absolute/test-folder --ui-test-audio /absolute/synthetic.wav` to isolate history/preferences
-and exercise the normal recognition/output flow without playing audio. Omit the audio argument to test the
-real microphone. The test controls, injected audio and artificial delay are absent from release builds.
-
-Run the complete local gate when both architecture runtimes and the model are available:
+## Testing & Packaging
 
 ```bash
-make verify
-```
+# Recommended full local gate (lint + >=70% coverage + UI + live capture + build + smoke + E2E)
+make check
 
-This cleans the build, runs tests, creates and verifies the Universal DMG, launches the built app as a
-smoke test, and runs the real-model quality check natively and through x86_64/Rosetta. Pull requests run optimized tests and compile checks
-on Apple Silicon and Intel through GitHub Actions.
+# Individual suites
+make test                 # Swift 6 strict concurrency & -warnings-as-errors unit suite
+make coverage             # LLVM line coverage report (>= 70% gate)
+make test-menu            # AppKit menu Light/Dark snapshots
+make test-hud             # Floating HUD state & layout tests
+make test-capture         # Real macOS AVAudioEngine 3-mode capture matrix
+make test-capture-e2e     # Real speech fixtures -> LiveAudioSession -> CrispASR
+make test-quality         # Real-model CER & developer-term gates (supports all 4 profiles)
 
-## Package
-
-```bash
+# Universal DMG (arm64 + x86_64, zero bundled model weights)
 make runtimes
 make package
-```
 
-This creates one Universal DMG in `build/` for Apple Silicon and Intel, without the ASR model.
-Packaging is blocked when the test suite fails.
-Intel uses Accelerate instead of Metal and is expected to transcribe more slowly.
-The default package is locally signed. Internal distribution without a Gatekeeper warning requires
-the company's Developer ID Application certificate and Apple notarization.
-
-After storing notarytool credentials in a keychain profile, create the hardened, notarized release with:
-
-```bash
+# Signed & Apple-notarized release DMG
 make release \
-  SIGN_IDENTITY="Developer ID Application: Company Name (TEAMID)" \
+  SIGN_IDENTITY="Developer ID Application: Your Organization (TEAMID)" \
   NOTARY_PROFILE="linea-notary"
 ```
 
-## Manual Updates
-
-Updates are opt-in: configure the trusted team's HTTPS manifest address, then explicitly check
-for a newer version. No release endpoint is bundled. The helper downloads only on request and
-returns a verified DMG for manual installation; it never opens, mounts, or installs it, removes
-quarantine, or bypasses Gatekeeper. The ASR model remains a separate download/import.
-
-The configured feed operator is the trust point. HTTPS uses the system's certificate trust,
-including company-installed trusted certificates. Enterprise DNS names (including `.internal`
-and single-label names) and HTTPS ports such as 8443 are supported. URLs must have no credentials,
-fragment, or traversal path. IP literals, localhost, and `.local` hosts are rejected. This is URL
-validation, not a DNS/IP firewall: a trusted company hostname may resolve to a private address.
-Manifest redirects must retain the original HTTPS host and port. DMG URLs and their redirects may
-use a different HTTPS CDN host under the same URL rules; at most five redirects are accepted.
-Cookies and stored HTTP credentials are not sent.
-
-The JSON manifest uses `schemaVersion: 1`, required string fields `version`, `minimumSystemVersion`,
-`downloadURL`, and `sha256`, plus an optional integer `byteCount`. Unknown fields and unsupported
-schemas are rejected. Versions contain one to three numeric components without leading zeros or
-prerelease/build suffixes; `1.10` is newer than `1.9`, and `1` equals `1.0.0`. `downloadURL` must end
-in `.dmg` before any query, and `sha256` must be exactly 64 lowercase hexadecimal characters.
-
-Checks accept at most 64 KiB of manifest data. Installers are limited to 1 GiB and require matching
-SHA-256, matching `byteCount` when supplied, and a UDIF DMG trailer. Transfers use a 30-second idle
-timeout, a 30-second manifest deadline, and a 15-minute installer deadline. Downloads stay in a
-private staging folder until verification succeeds, then move to the chosen new `.dmg` path or a
-unique filename in Downloads, with quarantine metadata. Existing files are never replaced; failed
-or cancelled transfers remove staging files. Progress reports downloaded bytes, not verification
-completion; only a successful return from `AppUpdate.downloadVerified` means the file is ready.
-
-SHA-256 detects a mismatched or tampered download, **not an untrusted publisher**: authenticity here
-depends on the trusted HTTPS feed. It does not replace Developer ID signing or Apple notarization.
-Generate the manifest from the final DMG **after** signing/notarization/stapling, using your actual
-artifact path, release version, and hosted DMG URL:
+Generate an opt-in HTTPS manual update manifest after notarization:
 
 ```bash
-./scripts/create-update-manifest.sh "$DMG_PATH" "$RELEASE_VERSION" "$HTTPS_DMG_URL" 13.0 > update-manifest.json
+./scripts/create-update-manifest.sh \
+  build/Linea-Lite-0.3.0-macos-universal.dmg \
+  0.3.0 \
+  https://releases.example.com/Linea-Lite-0.3.0-macos-universal.dmg \
+  13.0 > update-manifest.json
 ```
 
-The script requires the build tools' Python 3 standard library and writes JSON to stdout; it does
-not upload anything. Host the DMG and manifest yourself, then configure that manifest's HTTPS URL.
-The UI calls `AppUpdate.validatedHTTPSURL`, `AppUpdate.fetchNewer(from:currentVersion:)`, and
-`AppUpdate.downloadVerified(_:to:progress:)`. Both network operations are async, propagate task
-cancellation, and have no MainActor/UI dependency. `runUpdateRegressionTests()` is an async throwing
-offline check using an isolated URLProtocol, including the manifest generator round trip.
+---
+
+## Privacy & Security
+
+Linea Desktop Lite processes audio locally by default and contains zero telemetry, accounts, or automatic installers. Read [SECURITY.md](SECURITY.md) for the complete trust model, clipboard handling, Keychain policy, ATS scope, and vulnerability reporting instructions.
+
+---
+
+## Contributing & Community
+
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and our [Code of Conduct](CODE_OF_CONDUCT.md) before opening a pull request.
+
+---
+
+## Acknowledgments
+
+- [CrispASR](https://github.com/CrispStrobe/CrispASR) (MIT) — native C++/GGML speech recognition runtime
+- [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR) (Apache-2.0) — Alibaba Cloud multilingual ASR models
+- [SenseVoice](https://github.com/FunAudioLLM/SenseVoice) (Apache-2.0) — FunAudioLLM ultra-fast speech model
+- [OpenAI Whisper](https://github.com/openai/whisper) & [whisper.cpp](https://github.com/ggerganov/whisper.cpp) (MIT) — Whisper-Large-v3-Turbo GGML weights
+- [cstr](https://huggingface.co/cstr) — GGUF model quantizations
 
 ## License
 
-Apache-2.0.
+Licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for details.

@@ -1,0 +1,170 @@
+name: Release Universal DMG
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (optional; defaults to Info.plist version)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Universal macOS DMG
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: brew install cmake
+
+      - name: Cache CrispASR runtimes
+        id: cache-runtimes
+        uses: actions/cache@v4
+        with:
+          path: |
+            .runtime/macos-arm64/qwen-asr
+            .runtime/macos-x86_64/qwen-asr
+          key: crisp-asr-runtimes-${{ hashFiles('scripts/build-qwen-runtime.sh', 'scripts/patches/**') }}
+
+      - name: Build CrispASR runtimes (arm64 + x86_64)
+        if: steps.cache-runtimes.outputs.cache-hit != 'true'
+        run: make runtimes
+
+      - name: Run verification gates
+        run: make lint coverage test-menu test-hud
+
+      - name: Import Developer ID signing certificate (optional)
+        if: ${{ secrets.DEVELOPER_ID_CERT_P12 != '' && secrets.DEVELOPER_ID_CERT_PASSWORD != '' && secrets.SIGN_IDENTITY != '' }}
+        env:
+          CERT_P12: ${{ secrets.DEVELOPER_ID_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD || 'linea-ci-keychain' }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/linea-signing.keychain-db"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          echo "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "$CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+      - name: Package Universal DMG
+        env:
+          SIGN_IDENTITY: ${{ secrets.SIGN_IDENTITY }}
+        run: |
+          if [ -n "$SIGN_IDENTITY" ]; then
+            make package SIGN_IDENTITY="$SIGN_IDENTITY" SIGN_FLAGS="--options runtime --timestamp"
+          else
+            make package
+          fi
+
+      - name: Notarize and staple DMG (optional)
+        if: >-
+          ${{
+            secrets.SIGN_IDENTITY != '' && (
+              (secrets.ASC_API_KEY_P8 != '' && secrets.ASC_API_KEY_ID != '') ||
+              (secrets.APPLE_ID != '' && secrets.APPLE_TEAM_ID != '' && secrets.APPLE_APP_SPECIFIC_PASSWORD != '')
+            )
+          }}
+        env:
+          ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
+          ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
+          ASC_API_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)"
+          DMG="build/Linea-Lite-${VERSION}-macos-universal.dmg"
+          KEY_PATH=""
+          cleanup_key() {
+            if [ -n "$KEY_PATH" ] && [ -f "$KEY_PATH" ]; then
+              rm -f "$KEY_PATH"
+            fi
+          }
+          trap cleanup_key EXIT
+          if [ -n "$ASC_API_KEY_P8" ] && [ -n "$ASC_API_KEY_ID" ]; then
+            KEY_PATH="$RUNNER_TEMP/AuthKey_${ASC_API_KEY_ID}.p8"
+            if printf '%s' "$ASC_API_KEY_P8" | grep -q "BEGIN PRIVATE KEY"; then
+              printf '%s\n' "$ASC_API_KEY_P8" > "$KEY_PATH"
+            else
+              printf '%s' "$ASC_API_KEY_P8" | base64 --decode > "$KEY_PATH"
+            fi
+            chmod 600 "$KEY_PATH"
+            if [ -n "$ASC_API_ISSUER_ID" ]; then
+              xcrun notarytool store-credentials "linea-ci-notary" \
+                --key "$KEY_PATH" \
+                --key-id "$ASC_API_KEY_ID" \
+                --issuer "$ASC_API_ISSUER_ID"
+            else
+              xcrun notarytool store-credentials "linea-ci-notary" \
+                --key "$KEY_PATH" \
+                --key-id "$ASC_API_KEY_ID"
+            fi
+          else
+            xcrun notarytool store-credentials "linea-ci-notary" \
+              --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_APP_SPECIFIC_PASSWORD"
+          fi
+          NOTARY_PROFILE="linea-ci-notary" ./scripts/notarize.sh "$DMG"
+
+      - name: Run app smoke test
+        run: make smoke
+
+      - name: Generate SHA-256 checksum and update manifest
+        run: |
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)"
+          TAG="${GITHUB_REF_NAME}"
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          DMG="build/Linea-Lite-${VERSION}-macos-universal.dmg"
+          (cd build && shasum -a 256 "Linea-Lite-${VERSION}-macos-universal.dmg" > "Linea-Lite-${VERSION}-macos-universal.dmg.sha256")
+          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/Linea-Lite-${VERSION}-macos-universal.dmg"
+          ./scripts/create-update-manifest.sh "$DMG" "$VERSION" "$DOWNLOAD_URL" 13.0 > "build/update-manifest.json"
+          cat "build/Linea-Lite-${VERSION}-macos-universal.dmg.sha256"
+          cat "build/update-manifest.json"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linea-lite-universal-dmg
+          path: |
+            build/Linea-Lite-*-macos-universal.dmg
+            build/Linea-Lite-*-macos-universal.dmg.sha256
+            build/update-manifest.json
+
+      - name: Check existing signed release protection
+        id: release-guard
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HAS_SIGNING: ${{ secrets.SIGN_IDENTITY != '' && 'true' || 'false' }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "$HAS_SIGNING" != "true" ] && gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null | grep -q '\.dmg$'; then
+            echo "Existing DMG release asset found for $TAG and CI signing secrets are not configured; preserving existing release assets."
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v') && steps.release-guard.outputs.should_publish == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            build/Linea-Lite-*-macos-universal.dmg
+            build/Linea-Lite-*-macos-universal.dmg.sha256
+            build/update-manifest.json

@@ -1,0 +1,20 @@
+{
+  "terms": [
+    {
+      "canonical": "Linea Lite",
+      "aliases": ["丽娜莱特", "林尼亚"]
+    },
+    {
+      "canonical": "Qwen3-ASR",
+      "aliases": ["千问三 ASR", "千问3ASR"]
+    },
+    {
+      "canonical": "CrispASR",
+      "aliases": ["克里斯普 ASR"]
+    },
+    {
+      "canonical": "Liquid Glass",
+      "aliases": ["液态玻璃", "水玻璃"]
+    }
+  ]
+}

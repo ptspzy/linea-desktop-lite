@@ -1,3 +1,38 @@
+# 0.3.0 Multi-Engine Model Downloads, Minimalist Liquid Glass Dashboard & Open-Source Release
+
+Local run: 2026-12-23. Added 4-engine local ASR support (`SenseVoice-Small`, `Whisper-Large-v3-Turbo`,
+`Qwen3-ASR 0.6B`, `Qwen3-ASR 1.7B`), resumable in-app mirror downloader (`HF-Mirror`, `HuggingFace`,
+custom team/intranet mirrors) with mandatory size + SHA-256 verification, optional `team-config.json`
+rollout defaults, minimalist native macOS 26 Liquid Glass control dashboard (`NavigationSplitView`
+with `#if compiler(>=6.2)` + `#available(macOS 26.0, *)` guards for macOS 13–25 & Xcode 16 CI
+compatibility), visual personal vocabulary / quick phrases / system prompt studio, instant pre-warmed
+hotkey capture (`~41 ms` under default `.softGateOnly` mode), ATS local networking
+(`NSAllowsLocalNetworking`) for intranet HTTP mirrors, Bluetooth/VPIO audio capture hardening, and
+full open-source governance documentation & GitHub release workflows.
+
+- `make check` (`lint`, `coverage`, `test-menu`, `test-hud`, `test-capture`, `build`, `smoke`,
+  `test-capture-e2e`), `make package`, and `make test-quality` all passed with exit code 0 under
+  Swift 6 strict concurrency (`-O -warnings-as-errors -strict-concurrency=complete`).
+- Core line coverage: **81.25%** (`>= 70%` gate; `ModelDownloader.swift` 83.49%,
+  `PromptAndPhraseStore.swift` 83.55%, `AppUpdate.swift` 90.32%, `TextCleanup.swift` 93.72%,
+  `WorkspaceVocabulary.swift` 90.77%). Excludes coordinator and native UI views.
+- Real-model download & end-to-end CrispASR verification via `HF-Mirror`:
+  - `SenseVoice-Small` (`sensevoice-small-q4_k.gguf`, 129 MiB): exact size + SHA-256 passed;
+    cold server boot `0.813s`, warm transcription `0.34s`, zero leaked `<|...|>` tokens.
+  - `Whisper-Large-v3-Turbo` (`ggml-large-v3-turbo-q5_0.bin`, 547 MiB): exact size + SHA-256
+    passed; cold server boot `0.475s`, warm transcription `1.65s`, hotword bias hit technical
+    terms (`Qwen3-ASR`, `MLX`, `balanced`) with zero prompt echo.
+  - `Qwen3-ASR 0.6B` (`make test-quality`): all decimal, branch, spelled branch, list, paragraph,
+    and 3-segment controlled long-audio gates passed (`CER 0.0000` on 6/7 fixtures, `0.0244` on
+    short reference).
+- Universal model-free package `build/Linea-Lite-0.3.0-macos-universal.dmg` verified (`arm64` +
+  `x86_64`, `minos 13.0` on both slices, zero `*.gguf`/`*.bin` files inside `.app`), signed with
+  Developer ID Application + Hardened Runtime + Apple Timestamp, notarized via `xcrun notarytool`
+  (`Accepted`), stapled (`xcrun stapler validate` passed on both `.dmg` and `.app`), and accepted by
+  Gatekeeper (`spctl --assess` -> `source=Notarized Developer ID`) with `hdiutil verify` valid.
+- Limits: physical Intel hardware and macOS 13–15 UI visuals rely on GitHub Actions CI (`macos-15` +
+  `macos-15-intel`) & `#available` fallbacks rather than physical Ventura/Intel hardware in this run.
+
 # 0.2.8 Workspace Hints and Clipboard Recovery
 
 Local run: 2026-09-25. Git's current branch and up to 24 recent local refs now

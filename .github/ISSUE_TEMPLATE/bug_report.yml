@@ -1,0 +1,57 @@
+name: Bug Report
+description: Report a bug, crash, audio capture issue, or model download failure
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please avoid pasting private transcripts, audio files, or API keys.
+        The built-in Diagnostics report (Settings -> Local Diagnostics -> Copy) contains zero transcript or audio data.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Linea Lite -> Model Engine
+        2. Select ...
+        3. Press Right Option ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: model
+    attributes:
+      label: Active ASR Model
+      options:
+        - SenseVoice-Small
+        - Whisper-Large-v3-Turbo
+        - Qwen3-ASR 0.6B
+        - Qwen3-ASR 1.7B
+        - None / Not installed yet
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: macOS Version & Architecture
+      placeholder: "e.g., macOS 26.3 (Apple Silicon arm64) / macOS 15.4 (Intel x86_64)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Local Diagnostics (optional, safe to share)
+      description: Copy from Settings -> Local Diagnostics -> Copy. Contains no transcripts or audio.
+      render: text

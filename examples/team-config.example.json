@@ -1,0 +1,9 @@
+{
+  "teamName": "Acme Engineering Voice",
+  "defaultMirror": "custom",
+  "customMirrorBaseURL": "https://models.company.internal/linea-models/",
+  "defaultModelProfile": "qwen3-asr-0.6b",
+  "updateManifestURL": "https://releases.company.internal/linea/update.json",
+  "defaultLLMBaseURL": "http://127.0.0.1:11434/v1",
+  "defaultLLMModel": "qwen2.5:3b"
+}

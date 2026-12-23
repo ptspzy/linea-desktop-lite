@@ -1,0 +1,32 @@
+Linea Desktop Lite
+Copyright 2025-2026 Linea Contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-Party Components & Optional Downloaded Models
+=================================================
+
+Bundled native inference runtime:
+- CrispASR
+  https://github.com/CrispStrobe/CrispASR
+  Licensed under the MIT License (see Resources/licenses/CrispASR-MIT.txt).
+
+Optional local speech recognition models downloaded on demand by the user
+(never bundled inside the application bundle or DMG):
+- SenseVoice-Small (FunAudioLLM / Alibaba Cloud)
+  https://github.com/FunAudioLLM/SenseVoice
+  GGUF conversion by cstr: https://huggingface.co/cstr/sensevoice-small-GGUF
+  Licensed under the Apache License, Version 2.0.
+- Whisper-Large-v3-Turbo (OpenAI Whisper / whisper.cpp GGML conversion)
+  https://github.com/openai/whisper
+  https://huggingface.co/ggerganov/whisper.cpp
+  Licensed under the MIT License.
+- Qwen3-ASR 0.6B & 1.7B (Alibaba Cloud)
+  https://github.com/QwenLM/Qwen3-ASR
+  GGUF conversions by cstr:
+    https://huggingface.co/cstr/qwen3-asr-0.6b-GGUF
+    https://huggingface.co/cstr/qwen3-asr-1.7b-GGUF
+  Licensed under the Apache License, Version 2.0.
+
+The full Apache-2.0 and CrispASR MIT license texts are included under
+Resources/licenses/. This notice does not modify their terms.
