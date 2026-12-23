@@ -217,96 +217,117 @@ struct DashboardRootView: View {
 
   @ToolbarContentBuilder
   private var contextualToolbarItems: some ToolbarContent {
+    ToolbarItemGroup(placement: .automatic) {
+      contextualAutomaticToolbarContent
+    }
+    if viewModel.selectedTab == .modelEngine {
+      ToolbarItem(placement: .primaryAction) {
+        reloadASRToolbarButton
+      }
+    }
+  }
+
+  @ViewBuilder
+  private var contextualAutomaticToolbarContent: some View {
     switch viewModel.selectedTab {
     case .voiceInput:
-      ToolbarItem(placement: .automatic) {
-        Button {
-          viewModel.selectedTab = .modelEngine
-        } label: {
-          HStack(spacing: 5) {
-            Image(systemName: "waveform")
-              .font(.system(size: 11.5))
-            Text(viewModel.hasActiveInstalledModel ? viewModel.selectedModelProfile.displayName : "未安装模型")
-              .font(.system(size: 12))
-          }
-        }
-        .help("切换本地语音模型")
-      }
-
+      voiceInputToolbarButton
     case .modelEngine:
-      ToolbarItem(placement: .automatic) {
-        Button("本地导入…") {
-          viewModel.onImportLocalModel?(nil)
-        }
-        .disabled(!viewModel.canModifyModel)
-      }
-      ToolbarItem(placement: .primaryAction) {
-        Button {
-          viewModel.onReloadASR?()
-        } label: {
-          if viewModel.isReloadingASR {
-            ProgressView().controlSize(.small)
-          } else {
-            Label("重载引擎", systemImage: "arrow.clockwise")
-          }
-        }
-        .disabled(!viewModel.canModifyModel || !viewModel.hasActiveInstalledModel)
-        .help("重新加载当前语音模型")
-      }
-
+      importModelToolbarButton
     case .history:
-      ToolbarItem(placement: .automatic) {
-        Menu {
-          ForEach(orderedRetentions, id: \.self) { retention in
-            Button {
-              viewModel.onSetHistoryRetention?(retention)
-            } label: {
-              if viewModel.historyRetention == retention {
-                Label(retentionLabel(retention), systemImage: "checkmark")
-              } else {
-                Text(retentionLabel(retention))
-              }
-            }
-          }
-        } label: {
-          Text(retentionLabel(viewModel.historyRetention))
-            .font(.system(size: 12))
-        }
-        .help("历史保留策略")
-      }
-      ToolbarItem(placement: .automatic) {
-        Button("清空") {
-          viewModel.onClearHistory?()
-        }
-        .disabled(viewModel.historyEntries.isEmpty)
-      }
-
+      historyToolbarControls
     case .vocabulary:
-      ToolbarItem(placement: .automatic) {
-        Button("打开词库文件") {
-          viewModel.onOpenPersonalVocabularyFile?()
-        }
-      }
-
+      vocabularyToolbarButton
     case .prompts:
-      ToolbarItem(placement: .automatic) {
-        if !viewModel.llmConfig.enabled {
-          Button("前往开启润色") {
-            viewModel.expandLLMConfig = true
-            viewModel.selectedTab = .modelEngine
+      promptsToolbarButton
+    case .settings:
+      settingsToolbarButton
+    }
+  }
+
+  private var voiceInputToolbarButton: some View {
+    Button {
+      viewModel.selectedTab = .modelEngine
+    } label: {
+      HStack(spacing: 5) {
+        Image(systemName: "waveform")
+          .font(.system(size: 11.5))
+        Text(viewModel.hasActiveInstalledModel ? viewModel.selectedModelProfile.displayName : "未安装模型")
+          .font(.system(size: 12))
+      }
+    }
+    .help("切换本地语音模型")
+  }
+
+  private var importModelToolbarButton: some View {
+    Button("本地导入…") {
+      viewModel.onImportLocalModel?(nil)
+    }
+    .disabled(!viewModel.canModifyModel)
+  }
+
+  private var reloadASRToolbarButton: some View {
+    Button {
+      viewModel.onReloadASR?()
+    } label: {
+      if viewModel.isReloadingASR {
+        ProgressView().controlSize(.small)
+      } else {
+        Label("重载引擎", systemImage: "arrow.clockwise")
+      }
+    }
+    .disabled(!viewModel.canModifyModel || !viewModel.hasActiveInstalledModel)
+    .help("重新加载当前语音模型")
+  }
+
+  @ViewBuilder
+  private var historyToolbarControls: some View {
+    Menu {
+      ForEach(orderedRetentions, id: \.self) { retention in
+        Button {
+          viewModel.onSetHistoryRetention?(retention)
+        } label: {
+          if viewModel.historyRetention == retention {
+            Label(retentionLabel(retention), systemImage: "checkmark")
+          } else {
+            Text(retentionLabel(retention))
           }
         }
       }
+    } label: {
+      Text(retentionLabel(viewModel.historyRetention))
+        .font(.system(size: 12))
+    }
+    .help("历史保留策略")
 
-    case .settings:
-      ToolbarItem(placement: .automatic) {
-        Button(viewModel.isCheckingUpdate ? "取消检查" : "检查更新") {
-          if viewModel.isCheckingUpdate {
-            viewModel.onCancelUpdate?()
-          } else {
-            viewModel.onCheckForUpdates?()
-          }
-        }
+    Button("清空") {
+      viewModel.onClearHistory?()
+    }
+    .disabled(viewModel.historyEntries.isEmpty)
+  }
+
+  private var vocabularyToolbarButton: some View {
+    Button("打开词库文件") {
+      viewModel.onOpenPersonalVocabularyFile?()
+    }
+  }
+
+  @ViewBuilder
+  private var promptsToolbarButton: some View {
+    if !viewModel.llmConfig.enabled {
+      Button("前往开启润色") {
+        viewModel.expandLLMConfig = true
+        viewModel.selectedTab = .modelEngine
+      }
+    }
+  }
+
+  private var settingsToolbarButton: some View {
+    Button(viewModel.isCheckingUpdate ? "取消检查" : "检查更新") {
+      if viewModel.isCheckingUpdate {
+        viewModel.onCancelUpdate?()
+      } else {
+        viewModel.onCheckForUpdates?()
       }
     }
   }
