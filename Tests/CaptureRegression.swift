@@ -496,8 +496,12 @@ func runCaptureRegressionTests() throws {
     let totalChunks = 45 // 45 x 100ms (4800 frames) = 4.5s
     let producerDone = DispatchSemaphore(value: 0)
     DispatchQueue.global(qos: .userInteractive).async {
+      let threadVpio9Format = AVAudioFormat(
+        commonFormat: .pcmFormatFloat32, sampleRate: 48_000, interleaved: false,
+        channelLayout: makeDiscreteLayout(channels: 9)
+      )
       for chunk in 0..<totalChunks {
-        let buf = AVAudioPCMBuffer(pcmFormat: vpio9Format, frameCapacity: 4_800)!
+        let buf = AVAudioPCMBuffer(pcmFormat: threadVpio9Format, frameCapacity: 4_800)!
         buf.frameLength = 4_800
         let sec = Double(chunk) * 0.1
         let amp: Float
