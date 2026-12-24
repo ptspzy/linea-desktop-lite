@@ -53,11 +53,13 @@ enum DashboardTab: String, CaseIterable, Identifiable, Sendable {
 @MainActor
 final class DashboardViewModel: ObservableObject {
   @Published var selectedTab: DashboardTab = .voiceInput
-  @Published var appVersion: String = "0.3.0"
+  @Published var appVersion: String = "0.4.0"
   @Published var teamName: String? = nil
+  let hardwareRecommendation: HardwareASRRecommendation = recommendedASRProfile()
 
   // Live dictation status
   @Published var statusText: String = "就绪"
+  @Published var audioRouteNotice: String? = nil
   @Published var isRecording: Bool = false
   @Published var isBusy: Bool = false
   @Published var isImportingModel: Bool = false
@@ -126,6 +128,7 @@ final class DashboardViewModel: ObservableObject {
   // Settings & Updates
   @Published var recognitionLanguage: QwenRecognitionLanguage = .chinesePrimary
   @Published var modelIdlePolicy: QwenIdlePolicy = .minutes5
+  @Published var punctuationStyle: PunctuationStyle = .smart
   @Published var removeFillerWords: Bool = false
   @Published var cjkLatinSpacing: Bool = true
   @Published var launchAtLogin: Bool = false
@@ -184,6 +187,7 @@ final class DashboardViewModel: ObservableObject {
 
   var onSelectLanguage: ((QwenRecognitionLanguage) -> Void)?
   var onSelectIdlePolicy: ((QwenIdlePolicy) -> Void)?
+  var onSelectPunctuationStyle: ((PunctuationStyle) -> Void)?
   var onToggleFillerWords: ((Bool) -> Void)?
   var onToggleCJKLatinSpacing: ((Bool) -> Void)?
   var onToggleLaunchAtLogin: ((Bool) -> Void)?
@@ -194,6 +198,10 @@ final class DashboardViewModel: ObservableObject {
 
   var hasActiveInstalledModel: Bool {
     installedModels[selectedModelProfile] != nil
+  }
+
+  var isSetupComplete: Bool {
+    hasActiveInstalledModel && microphoneAuthorized && accessibilityAuthorized
   }
 
   var canModifyModel: Bool {
@@ -270,6 +278,16 @@ final class DashboardViewModel: ObservableObject {
       }
       .prefix(4)
       .map { AppUsageSlice(name: $0.key, count: $0.value, share: Double($0.value) / Double(total)) }
+  }
+
+  func showAudioRouteNotice(_ message: String) {
+    audioRouteNotice = message
+    Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: 4_000_000_000)
+      if self?.audioRouteNotice == message {
+        self?.audioRouteNotice = nil
+      }
+    }
   }
 
   func showToast(_ message: String) {

@@ -21,7 +21,8 @@ struct CustomShortcut: Codable, Equatable {
     else { return false }
     // Common editing/system shortcuts must remain available in the target application.
     if flags == .command && [0, 6, 7, 8, 9, 12, 13, 48, 49].contains(keyCode) { return false }
-    if flags == [.command, .shift] && [3, 4, 5].contains(keyCode) { return false }
+    // macOS Screenshot shortcuts: Cmd+Shift+3 (20), Cmd+Shift+4 (21), Cmd+Shift+5 (23).
+    if flags == [.command, .shift] && [20, 21, 23].contains(keyCode) { return false }
     if flags == [.control, .command] && keyCode == 12 { return false }
     return true
   }
@@ -83,6 +84,22 @@ enum PushToTalkShortcut: String, CaseIterable {
     case .rightCommand: 0x10
     }
   }
+
+  var leftDeviceMask: UInt {
+    switch self {
+    case .rightOption: 0x20
+    case .rightControl: 0x01
+    case .rightCommand: 0x08
+    }
+  }
+
+  var modifierFlag: NSEvent.ModifierFlags {
+    switch self {
+    case .rightOption: .option
+    case .rightControl: .control
+    case .rightCommand: .command
+    }
+  }
 }
 
 func modifierKeyPressed(
@@ -91,6 +108,30 @@ func modifierKeyPressed(
   shortcut: PushToTalkShortcut
 ) -> Bool? {
   keyCode == shortcut.keyCode ? isPressed : nil
+}
+
+/// Evaluates a `flagsChanged` event for a modifier-only push-to-talk shortcut:
+/// - Distinguishes right vs left modifier using IOKit device masks (with fallback for virtual/KVM keyboards).
+/// - Rejects starting a press when other unrelated modifiers (Cmd/Ctrl/Option/Shift) are simultaneously held.
+func modifierKeyPressed(
+  keyCode: UInt16,
+  flags: NSEvent.ModifierFlags,
+  currentlyPressed: Bool,
+  shortcut: PushToTalkShortcut
+) -> Bool? {
+  guard keyCode == shortcut.keyCode else { return nil }
+  let raw = flags.rawValue
+  let hasSideSpecificBits = (raw & (shortcut.deviceMask | shortcut.leftDeviceMask)) != 0
+  let isDown = hasSideSpecificBits
+    ? (raw & shortcut.deviceMask) != 0
+    : flags.contains(shortcut.modifierFlag)
+  if isDown && !currentlyPressed {
+    let unrelated = flags.intersection([.command, .control, .option, .shift]).subtracting(shortcut.modifierFlag)
+    if !unrelated.isEmpty || (hasSideSpecificBits && (raw & shortcut.leftDeviceMask) != 0) {
+      return nil
+    }
+  }
+  return isDown
 }
 
 struct PushToTalkState {

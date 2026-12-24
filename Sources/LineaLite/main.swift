@@ -316,16 +316,21 @@ private final class PushToTalkKey {
       }
       return
     }
-    let isPressed = flags.rawValue & shortcut.deviceMask != 0
     if let pressed = modifierKeyPressed(
       keyCode: keyCode,
-      isPressed: isPressed,
+      flags: flags,
+      currentlyPressed: state.isPressed,
       shortcut: shortcut
     ) {
       handle(pressed)
-    } else if state.isPressed && !isPressed {
-      // Auto-heal if macOS swallowed the shortcut key-up event across Secure Input or Mission Control.
-      handle(false)
+    } else if state.isPressed {
+      let sideMaskActive = flags.rawValue & shortcut.deviceMask != 0
+      let fallbackActive = (flags.rawValue & (shortcut.deviceMask | shortcut.leftDeviceMask)) == 0
+        && flags.contains(shortcut.modifierFlag)
+      if !sideMaskActive && !fallbackActive {
+        // Auto-heal if macOS swallowed the shortcut key-up event across Secure Input or Mission Control.
+        handle(false)
+      }
     }
   }
 
@@ -374,6 +379,7 @@ private final class DictationEngine {
   var audioCaptureMode: AudioCaptureMode = .defaultMode
   private(set) var lastCaptureDiagnostics: CaptureDiagnostics?
   var onLiveTranscriptUpdate: (@MainActor (String, String) -> Void)?
+  var onAudioCaptureInterrupted: (@MainActor (Bool) -> Void)?
   private var preparedLiveEngine: PreparedLiveEngine?
   private var liveEnginePrepID: UUID?
   private var reprepareWorkItem: DispatchWorkItem?
@@ -736,6 +742,11 @@ private final class DictationEngine {
     cancelLivePreviewTask()
     switch capture {
     case .live(let session):
+      session.onConfigurationInterrupted = { [weak self] recovered in
+        Task { @MainActor [weak self] in
+          self?.onAudioCaptureInterrupted?(recovered)
+        }
+      }
       liveSession = session
       recorder = nil
       audioURL = nil
@@ -1460,11 +1471,26 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
   private var cachedInstalledModels: [QwenModelProfile: InstalledQwenModel] = [:]
   private var cachedInputDevices: [AudioInputDevice] = []
   private var wakeObserver: NSObjectProtocol?
+  private var willSleepObserver: NSObjectProtocol?
+  private var sessionResignObserver: NSObjectProtocol?
+  private var reopenObserver: NSObjectProtocol?
   private var defaultInputListenerBlock: AudioObjectPropertyListenerBlock?
   private var devicesListenerBlock: AudioObjectPropertyListenerBlock?
   private var signalSources: [DispatchSourceSignal] = []
   private var startingHUDWorkItem: DispatchWorkItem?
   private var capturePreviewAnchorRect: NSRect?
+  private var modelWarmupTask: Task<Void, Never>?
+  private var activeModelDownloadID: UUID?
+  private var activeUpdateID: UUID?
+  private var pendingActivatedProfile: QwenModelProfile?
+
+  private var isDictationActive: Bool {
+    engine.isBusy || isStarting || isFinishing || isDelivering
+  }
+
+  private var canMutateModel: Bool {
+    !isImportingModel && modelDownloadTask == nil && !dashboardViewModel.isReloadingASR && !isDictationActive
+  }
   private var audioInputSelection = AudioInputSelection(
     storedValue: appDefaults.string(forKey: "audioInputDeviceUID")
   )
@@ -1473,6 +1499,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
   ) ?? .defaultMode
   private var selectedModelProfile: QwenModelProfile = resolvedQwenModelProfile(
     preferred: QwenModelProfile(rawValue: appDefaults.string(forKey: "selectedModelProfile") ?? "")
+      ?? recommendedASRProfile().profile
   )
   private var recognitionLanguage = QwenRecognitionLanguage(
     rawValue: appDefaults.string(forKey: "recognitionLanguage") ?? ""
@@ -1484,6 +1511,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
     return value
   }()
+  private var punctuationStyle = PunctuationStyle(
+    rawValue: appDefaults.string(forKey: "punctuationStyle") ?? ""
+  ) ?? .smart
   private var removeFillerWords: Bool = appDefaults.object(forKey: "removeFillerWords") == nil
     ? true : appDefaults.bool(forKey: "removeFillerWords")
   private var cjkLatinSpacing: Bool = appDefaults.object(forKey: "cjkLatinSpacing") == nil
@@ -1560,6 +1590,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
   private let audioInputMenuItem = NSMenuItem(title: "麦克风输入", action: nil, keyEquivalent: "")
   private let captureModeMenuItem = NSMenuItem(title: "收音模式", action: nil, keyEquivalent: "")
   private var captureModeMenuItems: [AudioCaptureMode: NSMenuItem] = [:]
+  private let punctuationStyleMenuItem = NSMenuItem(title: "标点风格", action: nil, keyEquivalent: "")
+  private var punctuationStyleMenuItems: [PunctuationStyle: NSMenuItem] = [:]
   private let fillerWordsMenuItem = NSMenuItem(
     title: "去口水词（嗯 / 呃 / 那个就是说）",
     action: #selector(toggleFillerWords(_:)),
@@ -1651,12 +1683,26 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.accessory)
+    installMainMenu()
     installTerminationSignalHandlers()
     applyTeamDistributionDefaultsIfNeeded()
-    Task.detached(priority: .utility) { removeStaleCaptureFiles() }
+    Task.detached(priority: .utility) {
+      reapOrphanedQwenServer()
+      removeStaleCaptureFiles()
+    }
     setQwenIdlePolicy(modelIdlePolicy)
     reloadInstalledModelsCache()
     registerAudioRouteAndWakeObservers()
+    reopenObserver = DistributedNotificationCenter.default().addObserver(
+      forName: Notification.Name("com.linea.lite.reopen"),
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      Task { @MainActor [weak self] in
+        guard let self else { return }
+        self.showDashboard(tab: self.cachedInstalledModels[self.selectedModelProfile] == nil ? .modelEngine : .voiceInput)
+      }
+    }
     loadSavedWorkspace()
     reloadPersonalVocabularyIfNeeded(force: true)
     quickPhrases = (try? loadQuickPhrases(from: quickPhrasesURL)) ?? []
@@ -1667,6 +1713,20 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
       engine.prepareRecorder()
     }
+    engine.onAudioCaptureInterrupted = { [weak self] recovered in
+      guard let self, self.engine.isRecording else { return }
+      if recovered {
+        self.status = "音频设备已切换 · 继续录音"
+        self.hud.showNotice("音频设备已切换 · 继续录音", color: .systemTeal, duration: 1.8)
+        self.dashboardViewModel.showAudioRouteNotice("录音过程中检测到麦克风切换，已自动重建链路并保留已录语音。")
+        self.refreshMenu()
+      } else {
+        self.status = "麦克风已断开 · 正在转写已录内容"
+        self.hud.showNotice("麦克风已断开 · 正在转写", color: .systemOrange, duration: 2.2)
+        self.dashboardViewModel.showAudioRouteNotice("录音过程中麦克风断开，已自动转写断开前录下的全部内容。")
+        self.finishDictation()
+      }
+    }
     engine.onLiveTranscriptUpdate = { [weak self] confirmed, draft in
       guard let self, self.engine.isRecording, self.liveTranscriptPreview else { return }
       if confirmed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -1675,10 +1735,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         return
       }
       let entries = self.activeVocabularyEntries
+      let style = self.punctuationStyle
+      let cjkSpacing = self.cjkLatinSpacing
       let formatPart: (String) -> String = { raw in
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
-        return cleanedQwenOutput(applyWorkspaceVocabulary(to: trimmed, entries: entries))
+        let cleaned = cleanedQwenOutput(applyWorkspaceVocabulary(to: trimmed, entries: entries))
+        return applyPunctuationStyle(cleaned, style: style, cjkLatinSpacing: cjkSpacing)
       }
       let compacted = compactLiveCaption(confirmed: formatPart(confirmed), draft: formatPart(draft))
       let anchor = self.livePreviewNearCursor ? self.capturePreviewAnchorRect : nil
@@ -1739,6 +1802,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     for source in signalSources { source.cancel() }
     signalSources.removeAll()
     unregisterAudioRouteAndWakeObservers()
+    if let reopenObserver {
+      DistributedNotificationCenter.default().removeObserver(reopenObserver)
+      self.reopenObserver = nil
+    }
     hotKey?.unregister()
     cancelStartingHUD()
     finishDrainWorkItem?.cancel()
@@ -1752,6 +1819,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     deliveryTask = nil
     downloadTask?.cancel()
     modelDownloadTask?.cancel()
+    modelWarmupTask?.cancel()
+    modelWarmupTask = nil
     accessibilityTimer?.invalidate()
     accessibilityTimer = nil
     stopLevelUpdates()
@@ -1759,7 +1828,85 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     recoveryTimer = nil
     hud.hide()
     engine.shutdown()
-    stopQwen()
+    beginQwenShutdown()
+  }
+
+  private func installMainMenu() {
+    let mainMenu = NSMenu()
+
+    let appMenuItem = NSMenuItem()
+    let appMenu = NSMenu(title: "Linea Lite")
+    appMenu.addItem(withTitle: "关于 Linea Lite", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+    appMenu.addItem(.separator())
+    let settingsItem = NSMenuItem(title: "设置…", action: #selector(openSettingsFromMainMenu(_:)), keyEquivalent: ",")
+    settingsItem.target = self
+    appMenu.addItem(settingsItem)
+    appMenu.addItem(.separator())
+    appMenu.addItem(withTitle: "隐藏 Linea Lite", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+    let hideOthers = NSMenuItem(title: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+    hideOthers.keyEquivalentModifierMask = [.command, .option]
+    appMenu.addItem(hideOthers)
+    appMenu.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+    appMenu.addItem(.separator())
+    appMenu.addItem(withTitle: "退出 Linea Lite", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    appMenuItem.submenu = appMenu
+    mainMenu.addItem(appMenuItem)
+
+    let editMenuItem = NSMenuItem()
+    let editMenu = NSMenu(title: "编辑")
+    editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+    let redoItem = NSMenuItem(title: "重做", action: Selector(("redo:")), keyEquivalent: "z")
+    redoItem.keyEquivalentModifierMask = [.command, .shift]
+    editMenu.addItem(redoItem)
+    editMenu.addItem(.separator())
+    editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+    editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+    editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+    editMenu.addItem(withTitle: "删除", action: #selector(NSText.delete(_:)), keyEquivalent: "")
+    editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+    editMenuItem.submenu = editMenu
+    mainMenu.addItem(editMenuItem)
+
+    let windowMenuItem = NSMenuItem()
+    let windowMenu = NSMenu(title: "窗口")
+    windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+    windowMenu.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+    windowMenu.addItem(.separator())
+    windowMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+    windowMenuItem.submenu = windowMenu
+    mainMenu.addItem(windowMenuItem)
+
+    NSApp.mainMenu = mainMenu
+    NSApp.windowsMenu = windowMenu
+  }
+
+  @objc private func openSettingsFromMainMenu(_ sender: Any?) {
+    showDashboard(tab: .settings)
+  }
+
+  private func scheduleModelProfileWarmup(_ profile: QwenModelProfile) {
+    modelWarmupTask?.cancel()
+    modelWarmupTask = Task.detached(priority: .utility) {
+      stopQwen()
+      guard !Task.isCancelled else { return }
+      prepareQwen(profile: profile)
+    }
+  }
+
+  private func applyPendingActivatedProfileIfReady() {
+    guard let pending = pendingActivatedProfile,
+          !isDictationActive, !isImportingModel, modelDownloadTask == nil, !dashboardViewModel.isReloadingASR else {
+      return
+    }
+    pendingActivatedProfile = nil
+    reloadInstalledModelsCache()
+    guard cachedInstalledModels[pending] != nil else { return }
+    selectedModelProfile = pending
+    appDefaults.set(pending.rawValue, forKey: "selectedModelProfile")
+    dashboardViewModel.showToast("\(pending.displayName) 已自动切换就绪")
+    preparePermissions()
+    scheduleModelProfileWarmup(pending)
+    refreshMenu()
   }
 
   private func installTerminationSignalHandlers() {
@@ -1781,6 +1928,20 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
       queue: .main
     ) { [weak self] _ in
       Task { @MainActor [weak self] in self?.handleAudioEnvironmentChanged(fromWake: true) }
+    }
+    willSleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.willSleepNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      Task { @MainActor [weak self] in self?.handleSystemWillSleepOrLock() }
+    }
+    sessionResignObserver = NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.sessionDidResignActiveNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      Task { @MainActor [weak self] in self?.handleSystemWillSleepOrLock() }
     }
     var address = AudioObjectPropertyAddress(
       mSelector: kAudioHardwarePropertyDefaultInputDevice,
@@ -1815,6 +1976,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
       NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
       self.wakeObserver = nil
     }
+    if let willSleepObserver {
+      NSWorkspace.shared.notificationCenter.removeObserver(willSleepObserver)
+      self.willSleepObserver = nil
+    }
+    if let sessionResignObserver {
+      NSWorkspace.shared.notificationCenter.removeObserver(sessionResignObserver)
+      self.sessionResignObserver = nil
+    }
     if let block = defaultInputListenerBlock {
       var address = AudioObjectPropertyAddress(
         mSelector: kAudioHardwarePropertyDefaultInputDevice,
@@ -1839,6 +2008,16 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
   }
 
+  private func handleSystemWillSleepOrLock() {
+    hotKey?.resetState()
+    if engine.isRecording {
+      finishDictation()
+    } else if isStarting {
+      cancelDictation()
+    }
+    engine.invalidatePreparedRecorder()
+  }
+
   private func handleAudioEnvironmentChanged(fromWake: Bool = false) {
     if fromWake {
       hotKey?.resetState()
@@ -1852,7 +2031,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
       // so we only build one clean AVAudioEngine once the audio route settles.
       engine.scheduleDebouncedReprepare()
     }
-    if isMenuOpen { refreshMenu(forceFullMenu: true) }
+    if isMenuOpen {
+      refreshMenu(forceFullMenu: true)
+    } else if isDashboardVisible {
+      syncDashboard()
+    }
   }
 
   #if LINEA_UI_TEST
@@ -1999,6 +2182,22 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
     captureModeMenuItem.submenu = captureModeSubmenu
     settings.addItem(captureModeMenuItem)
+    let punctuationSubmenu = NSMenu()
+    punctuationSubmenu.autoenablesItems = false
+    punctuationStyleMenuItems.removeAll()
+    for style in PunctuationStyle.allCases {
+      let item = NSMenuItem(
+        title: style.title,
+        action: #selector(selectPunctuationStyle(_:)),
+        keyEquivalent: ""
+      )
+      item.target = self
+      item.representedObject = style.rawValue
+      punctuationSubmenu.addItem(item)
+      punctuationStyleMenuItems[style] = item
+    }
+    punctuationStyleMenuItem.submenu = punctuationSubmenu
+    settings.addItem(punctuationStyleMenuItem)
     fillerWordsMenuItem.target = self
     settings.addItem(fillerWordsMenuItem)
     cjkLatinSpacingMenuItem.target = self
@@ -2183,9 +2382,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
   }
 
   private func startDictation() {
-    guard !engine.isBusy, !isStarting, !isFinishing, !isImportingModel, !isDelivering else {
+    guard !isDictationActive, !isImportingModel, !dashboardViewModel.isReloadingASR else {
       shortcut.reset()
-      status = "正在处理上一条录音"
+      status = dashboardViewModel.isReloadingASR ? "正在重载语音引擎，请稍候" : "正在处理上一条录音"
       refreshMenu()
       return
     }
@@ -2384,6 +2583,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     // Fetch active window/caret/selected-text/document context and preview anchor in one batched AX pass
     // concurrently with AVAudioEngine startup so Accessibility IPC never delays microphone capture start.
     if isTrusted, let pid = frontmostPID {
+      let allowSelectedText = llmCorrectionConfig.isReadyToRun && llmCorrectionConfig.sendWindowContext
+      let allowSurroundingText = !llmCorrectionConfig.enabled || llmCorrectionConfig.sendWindowContext
       contextFetchTask = Task.detached(priority: .userInitiated) { [weak self] in
         let fetched = Self.fetchFocusedContextAndAnchor(
           processID: pid,
@@ -2391,7 +2592,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
           bundleIdentifier: bundleIdentifier,
           isSecure: isSecure,
           wantAnchor: wantAnchor,
-          primaryScreenHeight: primaryScreenHeight
+          primaryScreenHeight: primaryScreenHeight,
+          includeSelectedText: allowSelectedText,
+          includeSurroundingText: allowSurroundingText
         )
         guard !Task.isCancelled else { return fetched }
         await MainActor.run { [weak self] in
@@ -2554,6 +2757,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         hud.showError()
       }
       refreshMenu()
+      applyPendingActivatedProfileIfReady()
       return
     }
 
@@ -2580,6 +2784,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
           self.deliveryTask = nil
         }
         self.refreshMenu()
+        self.applyPendingActivatedProfileIfReady()
       }
       // Wait briefly if the AX context pass is still wrapping up so LLM/Voice-to-Edit see full context.
       let fetchedContext = await pendingContextTask?.value.context
@@ -2597,6 +2802,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
       let allowParagraphs = paragraphFormattingAllowed(appName: appName, bundleIdentifier: bundleID)
       let removeFillers = self.removeFillerWords
       let cjkSpacing = self.cjkLatinSpacing
+      let activePunctuationStyle = self.punctuationStyle
       let rawTranscript = dictationResult.transcript
 
       // Run vocabulary matching & Layer-1 text cleanup off MainActor so the UI stays 60fps responsive.
@@ -2605,7 +2811,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
           applyWorkspaceVocabulary(to: rawTranscript, entries: entries),
           paragraphBreaks: allowParagraphs,
           removeFillerWords: removeFillers,
-          cjkLatinSpacing: cjkSpacing
+          cjkLatinSpacing: cjkSpacing,
+          punctuationStyle: activePunctuationStyle
         )
       }.value
       guard self.captureID == id, !Task.isCancelled else { return }
@@ -2634,7 +2841,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
       if !quickPhraseExpanded && self.llmCorrectionConfig.isReadyToRun {
         let apiKey = self.llmCorrectionConfig.isLocalEndpoint ? "" : LLMKeychainStore.loadAPIKey()
         let keepAlive = self.ollamaKeepAliveValue
-        if let selected = contextSnapshot.selectedText,
+        if self.llmCorrectionConfig.sendWindowContext,
+           let selected = contextSnapshot.selectedText,
            isVoiceEditIntent(instruction: rawFormatted, selectedText: selected) {
           self.status = "正在语音改写选中内容"
           self.hud.showProcessing("语音改写中")
@@ -2688,12 +2896,17 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             config: self.llmCorrectionConfig,
             apiKey: apiKey,
             hasTranscriptGlossaryMatch: glossarySelection.hasTranscriptMatch,
-            keepAlive: keepAlive
+            keepAlive: keepAlive,
+            punctuationStyle: activePunctuationStyle
           )
           guard self.captureID == id, !Task.isCancelled else { return }
           llmApplied = outcome.applied
-          var polished = cjkSpacing ? formattedCJKSpacing(outcome.text) : outcome.text
-          if llmApplied && isChatApp(appName: appName, bundleIdentifier: bundleID) {
+          var polished = applyPunctuationStyle(
+            outcome.text,
+            style: activePunctuationStyle,
+            cjkLatinSpacing: cjkSpacing
+          )
+          if llmApplied && activePunctuationStyle == .smart && isChatApp(appName: appName, bundleIdentifier: bundleID) {
             polished = normalizedChatSingleSentencePunctuation(polished)
           }
           text = polished
@@ -2856,7 +3069,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
       self.dictationPasteboard.restore(pasteboard, after: dictationChangeCount)
     }
     pasteboardRestoreWorkItem = restoreWorkItem
-    DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: restoreWorkItem)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: restoreWorkItem)
     return (true, modifierWait, "Cmd+V")
   }
 
@@ -2906,6 +3119,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     hud.hide()
     status = idleStatus
     refreshMenu()
+    applyPendingActivatedProfileIfReady()
     return true
   }
 
@@ -2933,6 +3147,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     hud.hide()
     status = engine.isBusy ? "已取消，等待本地识别结束" : "已取消"
     refreshMenu()
+    applyPendingActivatedProfileIfReady()
   }
 
   @objc private func retryDictation(_ sender: Any?) {
@@ -3195,10 +3410,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
       return
     }
     let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
+    let updateID = UUID()
+    activeUpdateID = updateID
     status = "正在检查更新"
     dashboardViewModel.updateStatusText = "正在检查更新…"
     downloadTask = Task { @MainActor in
       defer {
+        if self.activeUpdateID == updateID {
+          self.activeUpdateID = nil
+        }
         self.downloadTask = nil
         self.refreshMenu()
       }
@@ -3212,22 +3432,37 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         self.dashboardViewModel.updateStatusText = "发现新版本 v\(manifest.version)"
         let alert = NSAlert()
         alert.messageText = "发现新版本 \(manifest.version)"
-        alert.informativeText = "下载并校验安装包后，由你确认安装。现有语音模型和本地历史不会被替换。"
+        if let notes = manifest.releaseNotes?.trimmingCharacters(in: .whitespacesAndNewlines), !notes.isEmpty {
+          alert.informativeText = "\(notes)\n\n下载并通过签名与校验后，由你确认安装。现有语音模型和本地历史不会被替换。"
+        } else {
+          alert.informativeText = "下载并通过签名与校验后，由你确认安装。现有语音模型和本地历史不会被替换。"
+        }
         alert.addButton(withTitle: "下载")
         alert.addButton(withTitle: "稍后")
         NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        self.hotKey?.isSuspended = true
+        let alertResponse = alert.runModal()
+        guard alertResponse == .alertFirstButtonReturn else {
+          self.hotKey?.isSuspended = false
+          return
+        }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "Linea-Lite-\(manifest.version)-macos-universal.dmg"
         panel.allowedContentTypes = [.diskImage]
-        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        let panelResponse = panel.runModal()
+        self.hotKey?.isSuspended = false
+        guard panelResponse == .OK, let destination = panel.url else { return }
         self.status = "正在下载安装包"
         self.dashboardViewModel.updateStatusText = "正在下载安装包…"
         self.lastDownloadPercent = nil
         self.refreshMenu()
-        let downloaded = try await AppUpdate.downloadVerified(manifest, to: destination) { progress in
+        let downloaded = try await AppUpdate.downloadVerified(
+          manifest,
+          to: destination,
+          allowOverwrite: true
+        ) { progress in
           Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.activeUpdateID == updateID else { return }
             let percent = progress.fractionCompleted.map { Int($0 * 100) }
             guard percent != self.lastDownloadPercent else { return }
             self.lastDownloadPercent = percent
@@ -3239,8 +3474,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             #endif
           }
         }
-        self.status = "安装包已下载并通过校验"
-        self.dashboardViewModel.updateStatusText = "v\(manifest.version) 安装包已下载并校验"
+        self.status = "安装包已下载并通过签名与校验"
+        self.dashboardViewModel.updateStatusText = "v\(manifest.version) 安装包已下载并通过校验"
         NSWorkspace.shared.activateFileViewerSelecting([downloaded])
       } catch is CancellationError {
         self.status = "更新下载已取消"
@@ -3276,12 +3511,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
       preparePermissions()
     }
     #else
-    showDashboard(tab: .modelEngine)
+    showDashboard(tab: .voiceInput)
     #endif
   }
 
   @objc private func selectModelProfile(_ sender: NSMenuItem) {
-    guard !isImportingModel, !engine.isBusy, !isStarting, !isFinishing, !isDelivering,
+    guard canMutateModel,
           let rawValue = sender.representedObject as? String,
           let profile = QwenModelProfile(rawValue: rawValue) else { return }
     reloadInstalledModelsCache()
@@ -3293,10 +3528,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     if selectedModelProfile != profile {
       selectedModelProfile = profile
       appDefaults.set(profile.rawValue, forKey: "selectedModelProfile")
-      Task.detached(priority: .utility) {
-        stopQwen()
-        prepareQwen(profile: profile)
-      }
+      scheduleModelProfileWarmup(profile)
       status = "已切换为 \(profile.displayName)"
     } else {
       status = idleStatus
@@ -3321,6 +3553,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     recognitionLanguage = language
     appDefaults.set(language.rawValue, forKey: "recognitionLanguage")
     status = "识别语言：\(language.shortTitle)"
+    refreshMenu()
+  }
+
+  @objc private func selectPunctuationStyle(_ sender: NSMenuItem) {
+    guard let rawValue = sender.representedObject as? String,
+          let style = PunctuationStyle(rawValue: rawValue) else { return }
+    punctuationStyle = style
+    appDefaults.set(style.rawValue, forKey: "punctuationStyle")
+    status = "标点风格：\(style.shortTitle)"
     refreshMenu()
   }
 
@@ -3357,7 +3598,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     bundleIdentifier: String?,
     isSecure: Bool,
     wantAnchor: Bool,
-    primaryScreenHeight: CGFloat?
+    primaryScreenHeight: CGFloat?,
+    includeSelectedText: Bool = true,
+    includeSurroundingText: Bool = true
   ) -> (context: CapturedContextSnapshot, anchorRect: NSRect?) {
     let app = AXUIElementCreateApplication(processID)
     // Electron apps (Cursor/VS Code/Slack/Feishu/WeChat) routinely take 60-130 ms for AX IPC.
@@ -3437,14 +3680,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         let isSecureField = role == "AXSecureTextField"
           || subrole == (kAXSecureTextFieldSubrole as String)
         if !isSecureField {
-          if let rawSelectedText {
+          if includeSelectedText, let rawSelectedText {
             let trimmedSel = rawSelectedText.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmedSel.count >= 2 && trimmedSel.count <= 4_000 {
               selectedText = trimmedSel
             }
           }
           // Prefer an O(1) caret-centered text slice, clamped against charCount so EOF carets succeed!
-          if let rangeValue, CFGetTypeID(rangeValue) == AXValueGetTypeID() {
+          if includeSurroundingText, let rangeValue, CFGetTypeID(rangeValue) == AXValueGetTypeID() {
             var selected = CFRange(location: 0, length: 0)
             if AXValueGetValue(unsafeBitCast(rangeValue, to: AXValue.self), .cfRange, &selected),
                selected.location >= 0 {
@@ -3469,7 +3712,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
               }
             }
           }
-          if surroundingText == nil, let charCount, charCount > 0, charCount <= 8_000 {
+          if includeSurroundingText, surroundingText == nil, let charCount, charCount > 0, charCount <= 8_000 {
             var textValue: CFTypeRef?
             if AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &textValue) == .success,
                let rawText = textValue as? String {
@@ -3715,7 +3958,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
   }
 
   @objc private func removeUnusedModel(_ sender: Any?) {
-    guard !isImportingModel, !engine.isBusy, !isStarting, !isFinishing, !isDelivering else { return }
+    guard canMutateModel else { return }
     reloadInstalledModelsCache()
     syncSelectedModelProfile()
     let unused = QwenModelProfile.allCases.filter { $0 != selectedModelProfile && cachedInstalledModels[$0] != nil }
@@ -3726,7 +3969,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     alert.addButton(withTitle: "移除")
     alert.addButton(withTitle: "取消")
     NSApp.activate(ignoringOtherApps: true)
-    guard alert.runModal() == .alertFirstButtonReturn else { return }
+    hotKey?.isSuspended = true
+    let response = alert.runModal()
+    hotKey?.isSuspended = false
+    guard response == .alertFirstButtonReturn, canMutateModel else { return }
     do {
       _ = try removeInstalledQwenModel(for: target)
       reloadInstalledModelsCache()
@@ -3742,20 +3988,20 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
   }
 
   private func chooseModelFile(expectedProfile: QwenModelProfile?) {
-    guard !isImportingModel, modelDownloadTask == nil, !engine.isBusy, !isStarting, !isFinishing, !isDelivering else { return }
+    guard canMutateModel else { return }
     let panel = NSOpenPanel()
     panel.title = expectedProfile.map { "导入 \($0.displayName) 模型" } ?? "导入本地 ASR 模型文件"
     switch expectedProfile {
     case .senseVoiceSmall:
-      panel.message = "选择 sensevoice-small-q4_k.gguf 或 q8_0.gguf，校验成功后将移入 Linea Lite。"
+      panel.message = "选择 sensevoice-small-q4_k.gguf 或 q8_0.gguf，校验成功后将复制并安装到 Linea Lite（原文件保留）。"
     case .whisperLargeV3Turbo:
-      panel.message = "选择 ggml-large-v3-turbo-q5_0.bin 或 q8_0.bin，校验成功后将移入 Linea Lite。"
+      panel.message = "选择 ggml-large-v3-turbo-q5_0.bin 或 q8_0.bin，校验成功后将复制并安装到 Linea Lite（原文件保留）。"
     case .qwen0_6B:
-      panel.message = "选择 qwen3-asr-0.6b-q4_k.gguf（约 638 MiB，支持旧版 / imatrix / Q8_0），校验成功后会移入 Linea Lite。"
+      panel.message = "选择 qwen3-asr-0.6b-q4_k.gguf（约 638 MiB，支持旧版 / imatrix / Q8_0），校验成功后将复制并安装到 Linea Lite（原文件保留）。"
     case .qwen1_7B:
-      panel.message = "选择 qwen3-asr-1.7b-q4_k.gguf（约 1.50 GiB，支持 imatrix / Q5_K / Q8_0），校验成功后会移入 Linea Lite。"
+      panel.message = "选择 qwen3-asr-1.7b-q4_k.gguf（约 1.50 GiB，支持 imatrix / Q5_K / Q8_0），校验成功后将复制并安装到 Linea Lite（原文件保留）。"
     case nil:
-      panel.message = "选择已校验的 SenseVoice / Whisper-Large-v3-Turbo / Qwen3-ASR 模型文件（.gguf / .bin），支持多模型并存切换。"
+      panel.message = "选择已校验的 SenseVoice / Whisper-Large-v3-Turbo / Qwen3-ASR 模型文件（.gguf / .bin），复制安装后原文件保持不变，支持多模型并存切换。"
     }
     panel.prompt = "导入"
     panel.canChooseFiles = true
@@ -3766,8 +4012,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
       panel.allowedContentTypes = types
     }
     NSApp.activate(ignoringOtherApps: true)
-    guard panel.runModal() == .OK, let sourceURL = panel.url else {
+    hotKey?.isSuspended = true
+    let response = panel.runModal()
+    hotKey?.isSuspended = false
+    guard response == .OK, let sourceURL = panel.url else {
       preparePermissions()
+      return
+    }
+    guard canMutateModel else {
+      showMessage("当前无法导入", detail: "请等待录音、下载或引擎重载结束后再导入模型。")
       return
     }
     beginModelImport(from: sourceURL, expectedProfile: expectedProfile)
@@ -3792,7 +4045,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
   }
 
   @objc private func fixAccessibilityPermission(_ sender: Any?) {
-    guard !AXIsProcessTrusted() else { return }
+    guard !AXIsProcessTrusted() else {
+      enableHotKey()
+      return
+    }
     if accessibilityTimer == nil {
       prepareAccessibility()
     } else {
@@ -3817,7 +4073,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
       let outcome = await Task.detached(priority: .utility) { [weak self] () -> Result<InstalledQwenModel, Error> in
         do {
           stopQwen()
-          let installed = try installQwenModel(from: sourceURL, expectedProfile: expectedProfile) { progress in
+          let installed = try installQwenModel(
+            from: sourceURL,
+            expectedProfile: expectedProfile,
+            removeSource: false
+          ) { progress in
             Task { @MainActor [weak self] in
               guard let self else { return }
               switch progress {
@@ -3930,6 +4190,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     Model mirror: \(modelDownloadSource.mirror.rawValue)
     Language: \(recognitionLanguage.rawValue)
     Idle unload: \(modelIdlePolicy.shortTitle)
+    Punctuation style: \(punctuationStyle.rawValue)
     Filler cleanup: \(removeFillerWords ? "On" : "Off")
     Live preview: \(liveTranscriptPreview ? (livePreviewNearCursor ? "On (Near input)" : "On (Bottom HUD)") : "Off")
     Audio input: \(audioInputSelectionSummary(selection: audioInputSelection, available: availableAudioInputDevices()))
@@ -4025,6 +4286,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     status = "请允许辅助功能权限"
     refreshMenu()
     requestAccessibility()
+    accessibilityTimer?.invalidate()
     accessibilityTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] timer in
       guard AXIsProcessTrusted() else { return }
       timer.invalidate()
@@ -4081,7 +4343,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
       statusItem.button?.toolTip = "Linea Lite · 今日 \(todayCount) 条"
     }
     statusMenuItem.title = status
-    syncDashboard()
+    if isDashboardVisible || forceFullMenu {
+      syncDashboard()
+    }
     #if LINEA_UI_TEST
     testStatus.stringValue = status
     #else
@@ -4089,7 +4353,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     #endif
     statusMenuItem.toolTip = status
     captureMenuItem.title = (engine.isRecording && !isFinishing) || isStarting ? "结束录音" : "开始录音"
-    captureMenuItem.isEnabled = (!engine.isBusy || engine.isRecording) && !isFinishing && !isImportingModel && !isDelivering
+    captureMenuItem.isEnabled = (!engine.isBusy || engine.isRecording) && !isFinishing && !isImportingModel && !isDelivering && !dashboardViewModel.isReloadingASR
     revertLastPolishMenuItem.isHidden = lastPolishedDelivery == nil
     revertLastPolishMenuItem.isEnabled = lastPolishedDelivery != nil && !engine.isBusy && !isFinishing && !isDelivering
     let canRetry = !engine.isBusy && !isStarting && !isFinishing && !isDelivering && engine.recovery.available() != nil
@@ -4103,7 +4367,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
       item.isEnabled = shortcutMenuItem.isEnabled
     }
     syncSelectedModelProfile()
-    let canModifyModel = !isImportingModel && !engine.isBusy && !isStarting && !isFinishing && !isDelivering
+    let canModifyModel = canMutateModel
     let installedByProfile = cachedInstalledModels
     let activeInstalled = installedByProfile[selectedModelProfile]
     if isImportingModel {
@@ -4152,6 +4416,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
       if let item = captureModeMenuItems[mode] {
         item.state = audioCaptureMode == mode ? .on : .off
         item.isEnabled = canModifyModel
+      }
+    }
+    punctuationStyleMenuItem.title = "标点风格：\(punctuationStyle.shortTitle)"
+    punctuationStyleMenuItem.isEnabled = true
+    for style in PunctuationStyle.allCases {
+      if let item = punctuationStyleMenuItems[style] {
+        item.state = punctuationStyle == style ? .on : .off
+        item.isEnabled = true
       }
     }
     fillerWordsMenuItem.state = removeFillerWords ? .on : .off
@@ -4273,7 +4545,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
       if let mirror = config.defaultMirror {
         modelDownloadSource.mirror = mirror
       }
-      if let customURL = config.customMirrorBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines), !customURL.isEmpty {
+      if let customURL = config.customMirrorBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+         !customURL.isEmpty,
+         (try? ModelDownloader.validatedDownloadURL(customURL, allowPrivateHTTP: true)) != nil {
         modelDownloadSource.customBaseURL = customURL
         if config.defaultMirror == nil {
           modelDownloadSource.mirror = .customTeam
@@ -4291,7 +4565,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
       appDefaults.set(manifest, forKey: "updateManifestURL")
     }
     if appDefaults.data(forKey: "llmCorrectionConfig") == nil {
-      if let llmURL = config.defaultLLMBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines), !llmURL.isEmpty {
+      if let llmURL = config.defaultLLMBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+         !llmURL.isEmpty,
+         resolvedLLMChatCompletionsURL(from: llmURL) != nil {
         llmCorrectionConfig.baseURL = llmURL
       }
       if let llmModel = config.defaultLLMModel?.trimmingCharacters(in: .whitespacesAndNewlines), !llmModel.isEmpty {
@@ -4490,10 +4766,17 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
           return false
         }
       }
+      let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+      let keychainSaved = LLMKeychainStore.saveAPIKey(apiKey)
+      if !keychainSaved && !trimmedKey.isEmpty {
+        self.dashboardViewModel.llmTestSucceeded = false
+        self.dashboardViewModel.llmTestMessage = "无法将 API Key 写入系统钥匙串，请检查钥匙串权限后重试。"
+        self.syncDashboard()
+        return false
+      }
       self.llmCorrectionConfig = updatedConfig
       self.persistLLMCorrectionConfig()
-      _ = LLMKeychainStore.saveAPIKey(apiKey)
-      self.dashboardViewModel.llmAPIKey = apiKey
+      self.dashboardViewModel.llmAPIKey = trimmedKey
       if self.dashboardViewModel.llmTestSucceeded == false {
         self.dashboardViewModel.llmTestMessage = nil
         self.dashboardViewModel.llmTestSucceeded = nil
@@ -4670,6 +4953,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
       self.refreshMenu()
     }
 
+    vm.onSelectPunctuationStyle = { [weak self] style in
+      guard let self else { return }
+      self.punctuationStyle = style
+      appDefaults.set(style.rawValue, forKey: "punctuationStyle")
+      self.status = "标点风格：\(style.shortTitle)"
+      self.dashboardViewModel.showToast("标点风格已切换为「\(style.shortTitle)」")
+      self.refreshMenu()
+    }
+
     vm.onToggleFillerWords = { [weak self] enabled in
       guard let self else { return }
       self.removeFillerWords = enabled
@@ -4777,6 +5069,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     vm.recognitionLanguage = recognitionLanguage
     vm.modelIdlePolicy = modelIdlePolicy
+    vm.punctuationStyle = punctuationStyle
     vm.removeFillerWords = removeFillerWords
     vm.cjkLatinSpacing = cjkLatinSpacing
     vm.launchAtLogin = SMAppService.mainApp.status == .enabled
@@ -4785,16 +5078,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
   }
 
   private func switchToModelProfile(_ profile: QwenModelProfile) {
-    guard !isImportingModel, modelDownloadTask == nil, !engine.isBusy, !isStarting, !isFinishing, !isDelivering else { return }
+    guard canMutateModel else { return }
     reloadInstalledModelsCache()
     guard cachedInstalledModels[profile] != nil else { return }
     if selectedModelProfile != profile {
       selectedModelProfile = profile
       appDefaults.set(profile.rawValue, forKey: "selectedModelProfile")
-      Task.detached(priority: .utility) {
-        stopQwen()
-        prepareQwen(profile: profile)
-      }
+      scheduleModelProfileWarmup(profile)
       status = "已切换为 \(profile.displayName)"
       dashboardViewModel.showToast("已切换至 \(profile.displayName)")
     } else {
@@ -4804,8 +5094,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
   }
 
   private func startModelDownload(artifact: QwenModelArtifact) {
-    guard modelDownloadTask == nil, !isImportingModel else { return }
+    guard modelDownloadTask == nil, !isImportingModel, !dashboardViewModel.isReloadingASR else { return }
     let source = modelDownloadSource
+    let downloadID = UUID()
+    activeModelDownloadID = downloadID
     dashboardViewModel.downloadError = nil
     dashboardViewModel.activeDownload = ModelDownloadProgress(
       artifact: artifact,
@@ -4820,6 +5112,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     modelDownloadTask = Task { @MainActor [weak self] in
       defer {
         if let self {
+          if self.activeModelDownloadID == downloadID {
+            self.activeModelDownloadID = nil
+          }
           self.modelDownloadTask = nil
           self.dashboardViewModel.activeDownload = nil
           self.dashboardViewModel.refreshPartialDownloadSizes()
@@ -4832,7 +5127,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
           source: source
         ) { [weak self] progress in
           Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.activeModelDownloadID == downloadID else { return }
             self.dashboardViewModel.activeDownload = progress
             let pct = Int(progress.fractionCompleted * 100)
             switch progress.stage {
@@ -4852,15 +5147,18 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
         guard let self else { return }
         self.reloadInstalledModelsCache()
-        self.selectedModelProfile = installed.profile
-        appDefaults.set(installed.profile.rawValue, forKey: "selectedModelProfile")
-        self.status = "\(installed.profile.displayName)（\(installed.artifact.variantLabel)）已安装并激活"
         self.dashboardViewModel.downloadError = nil
-        self.dashboardViewModel.showToast("\(installed.profile.displayName) 下载完成并已激活")
-        self.preparePermissions()
-        Task.detached(priority: .utility) {
-          stopQwen()
-          prepareQwen(profile: installed.profile)
+        if self.isDictationActive {
+          self.pendingActivatedProfile = installed.profile
+          self.status = "\(installed.profile.displayName) 已下载，本次听写结束后自动切换"
+          self.dashboardViewModel.showToast("\(installed.profile.displayName) 已下载，本次听写结束后自动切换")
+        } else {
+          self.selectedModelProfile = installed.profile
+          appDefaults.set(installed.profile.rawValue, forKey: "selectedModelProfile")
+          self.status = "\(installed.profile.displayName)（\(installed.artifact.variantLabel)）已安装并激活"
+          self.dashboardViewModel.showToast("\(installed.profile.displayName) 下载完成并已激活")
+          self.preparePermissions()
+          self.scheduleModelProfileWarmup(installed.profile)
         }
       } catch is CancellationError {
         guard let self else { return }
@@ -4879,7 +5177,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
   }
 
   private func removeModelProfile(_ profile: QwenModelProfile) {
-    guard !isImportingModel, modelDownloadTask == nil, !engine.isBusy, !isStarting, !isFinishing, !isDelivering else { return }
+    guard canMutateModel else { return }
     guard profile != selectedModelProfile else { return }
     do {
       _ = try removeInstalledQwenModel(for: profile)
@@ -4893,7 +5191,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
   }
 
   private func reloadActiveASRModel() {
-    guard !dashboardViewModel.isReloadingASR, cachedInstalledModels[selectedModelProfile] != nil else { return }
+    guard canMutateModel, cachedInstalledModels[selectedModelProfile] != nil else { return }
     let profile = selectedModelProfile
     dashboardViewModel.isReloadingASR = true
     status = "正在重载 \(profile.displayName)…"
@@ -5015,6 +5313,46 @@ private func runAppCaptureSelfTest(requireLiveHardware: Bool) -> Int32 {
   return 0
 }
 
+#if !LINEA_UI_TEST
+private func migrateLegacyUserDefaultsIfNeeded() {
+  let migrationFlag = "didMigrateFromLegacyBundleID_v1"
+  guard !UserDefaults.standard.bool(forKey: migrationFlag) else { return }
+  let legacySuiteName = "io.github.linea.desktop-lite"
+  guard Bundle.main.bundleIdentifier != legacySuiteName,
+        let legacyDefaults = UserDefaults(suiteName: legacySuiteName) else {
+    UserDefaults.standard.set(true, forKey: migrationFlag)
+    return
+  }
+  let keysToMigrate = [
+    "useBuiltInTechLexicon",
+    "llmCorrectionConfig",
+    "audioInputDeviceUID",
+    "audioCaptureMode",
+    "selectedModelProfile",
+    "recognitionLanguage",
+    "modelIdlePolicy",
+    "punctuationStyle",
+    "removeFillerWords",
+    "cjkLatinSpacing",
+    "liveTranscriptPreview",
+    "livePreviewNearCursor",
+    "pushToTalkShortcut",
+    "customShortcut",
+    "diagnosticsV2",
+    "modelDownloadSource",
+    "updateManifestURL",
+    "workspacePath",
+  ]
+  for key in keysToMigrate {
+    if UserDefaults.standard.object(forKey: key) == nil,
+       let value = legacyDefaults.object(forKey: key) {
+      UserDefaults.standard.set(value, forKey: key)
+    }
+  }
+  UserDefaults.standard.set(true, forKey: migrationFlag)
+}
+#endif
+
 MainActor.assumeIsolated {
   if CommandLine.arguments.contains("--self-test-capture") {
     let requireLive = CommandLine.arguments.contains("--require-live-hardware")
@@ -5022,10 +5360,11 @@ MainActor.assumeIsolated {
     exit(runAppCaptureSelfTest(requireLiveHardware: requireLive))
   }
   #if !LINEA_UI_TEST
-  // Check older builds too; they do not yet participate in the process lock.
-  let bundleID = Bundle.main.bundleIdentifier ?? "io.github.linea.desktop-lite"
+  let bundleID = Bundle.main.bundleIdentifier ?? "com.linea.lite"
+  let reopenName = Notification.Name("com.linea.lite.reopen")
   if NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
     .contains(where: { $0.processIdentifier != getpid() && !$0.isTerminated }) {
+    DistributedNotificationCenter.default().post(name: reopenName, object: nil)
     exit(0)
   }
   let instance: SingleInstance
@@ -5036,12 +5375,14 @@ MainActor.assumeIsolated {
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     instance = try SingleInstance(lockURL: directory.appendingPathComponent("instance.lock"))
   } catch let posix as POSIXError where posix.code == .EWOULDBLOCK {
+    DistributedNotificationCenter.default().post(name: reopenName, object: nil)
     exit(0)
   } catch {
     NSLog("Linea Lite could not acquire its single-instance lock: %@", String(describing: error))
     exit(1)
   }
   defer { withExtendedLifetime(instance) {} }
+  migrateLegacyUserDefaultsIfNeeded()
   #endif
   let app = NSApplication.shared
   let delegate = AppDelegate()

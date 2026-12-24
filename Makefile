@@ -1,5 +1,5 @@
 APP_NAME := Linea Lite
-BUNDLE_ID := io.github.linea.desktop-lite
+BUNDLE_ID := com.linea.lite
 SIGN_IDENTITY ?= Linea Local Development
 SIGN_FLAGS ?=
 SWIFT_FLAGS ?= -O -warnings-as-errors -strict-concurrency=complete

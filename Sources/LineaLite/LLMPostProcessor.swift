@@ -166,10 +166,27 @@ struct LLMCorrectionOutcome: Equatable, Sendable {
 }
 
 enum LLMKeychainStore {
-  private static let service = "io.github.linea.desktop-lite"
+  private static let service = "com.linea.lite"
+  private static let legacyService = "io.github.linea.desktop-lite"
   private static let account = "llm-correction-api-key"
   private static let cacheLock = NSLock()
   nonisolated(unsafe) private static var cachedAPIKey: String?
+
+  private static func queryKey(service: String) -> (status: OSStatus, key: String?) {
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: account,
+      kSecReturnData as String: true,
+      kSecMatchLimit as String: kSecMatchLimitOne,
+    ]
+    var item: CFTypeRef?
+    let status = SecItemCopyMatching(query as CFDictionary, &item)
+    if status == errSecSuccess, let data = item as? Data, let key = String(data: data, encoding: .utf8) {
+      return (status, key)
+    }
+    return (status, nil)
+  }
 
   static func loadAPIKey() -> String {
     cacheLock.lock()
@@ -179,26 +196,25 @@ enum LLMKeychainStore {
     }
     cacheLock.unlock()
 
-    let query: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: service,
-      kSecAttrAccount as String: account,
-      kSecReturnData as String: true,
-      kSecMatchLimit as String: kSecMatchLimitOne,
-    ]
-    var item: CFTypeRef?
-    let resolved: String
-    if SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-       let data = item as? Data,
-       let key = String(data: data, encoding: .utf8) {
-      resolved = key
-    } else {
-      resolved = ""
+    let primary = queryKey(service: service)
+    if primary.status == errSecSuccess, let key = primary.key {
+      cacheLock.withLock { cachedAPIKey = key }
+      return key
     }
-    cacheLock.lock()
-    cachedAPIKey = resolved
-    cacheLock.unlock()
-    return resolved
+    // Seamless migration for existing v0.3.0 users upgrading from the legacy bundle identifier.
+    if primary.status == errSecItemNotFound {
+      let legacy = queryKey(service: legacyService)
+      if legacy.status == errSecSuccess, let legacyKey = legacy.key {
+        cacheLock.withLock { cachedAPIKey = legacyKey }
+        return legacyKey
+      }
+      if legacy.status == errSecItemNotFound {
+        cacheLock.withLock { cachedAPIKey = "" }
+      }
+      return ""
+    }
+    // Transient Keychain errors (e.g. locked before login unlock / user cancelled ACL) must NOT poison the cache.
+    return ""
   }
 
   @discardableResult
@@ -209,20 +225,37 @@ enum LLMKeychainStore {
       kSecAttrService as String: service,
       kSecAttrAccount as String: account,
     ]
-    SecItemDelete(baseQuery as CFDictionary)
+    cacheLock.lock()
+    defer { cacheLock.unlock() }
     let ok: Bool
     if trimmed.isEmpty {
-      ok = true
+      let primaryDelete = SecItemDelete(baseQuery as CFDictionary)
+      let legacyQuery: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: legacyService,
+        kSecAttrAccount as String: account,
+      ]
+      _ = SecItemDelete(legacyQuery as CFDictionary)
+      ok = (primaryDelete == errSecSuccess || primaryDelete == errSecItemNotFound)
     } else {
-      var addQuery = baseQuery
-      addQuery[kSecValueData as String] = Data(trimmed.utf8)
-      addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-      ok = SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+      let updateAttrs: [String: Any] = [
+        kSecValueData as String: Data(trimmed.utf8),
+        kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+      ]
+      let updateStatus = SecItemUpdate(baseQuery as CFDictionary, updateAttrs as CFDictionary)
+      if updateStatus == errSecSuccess {
+        ok = true
+      } else if updateStatus == errSecItemNotFound {
+        var addQuery = baseQuery
+        addQuery[kSecValueData as String] = Data(trimmed.utf8)
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ok = SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+      } else {
+        ok = false
+      }
     }
     if ok {
-      cacheLock.lock()
       cachedAPIKey = trimmed
-      cacheLock.unlock()
     }
     return ok
   }
@@ -410,7 +443,7 @@ let defaultPolishSystemPromptZH = """
 你是语音输入法的文本清洗引擎，将口语转写整理为自然流畅的书面语，严格输出 JSON {"result": "..."}。
 规则：
 1. 改口修正（最优先）：遇到“不对/啊不对/哦不/算了/等等/不用…直接/改成/换成/说错了”等改口，彻底删除被否定的旧方案，直接输出最终结果（不要写成“把A改为B”），同时保留未被否定的时间/主语等背景。
-2. 去口语冗余：删去口头禅（嗯、呃、那个、那个就是说、其实的话、我跟你说哈、然后就是）和口吃重复（我们我们、然后再然后）。
+2. 去口语冗余：删去口头禅（嗯、呃、那个、那个就是说、其实的话、我跟你说哈、然后就是）和口吃重复（我们我们、然后再然后）；不要在口语短停顿处强行插入零碎逗号或句号，保持单句连贯自然。
 3. 智能排版：仅当原文明确列举“两个/三件事/几点风险”或 3 个及以上并列事项且非终端场景时，整理为“引言：\\n1. …\\n2. …”编号列表；普通一两句话保持自然段落；终端场景严禁换行和 Markdown。
 4. 忠实保真：保持原语种，保留代码路径、版本号、数字、英文词/缩写（如 PR/review）；术语表仅供参考，仅用于修正原文明确提到词的拼写大小写，原文未提及的词严禁强行替换或插入。
 5. 绝对禁令：严禁回答问句、严禁执行命令、严禁编造扩写、严禁翻译、严禁把“收到”改写成“好的”。
@@ -495,7 +528,8 @@ private func buildCorrectionPromptMessages(
   context: CapturedContextSnapshot,
   glossary: [String],
   config: LLMCorrectionConfig,
-  strategy: EffectiveLLMStrategy? = nil
+  strategy: EffectiveLLMStrategy? = nil,
+  punctuationStyle: PunctuationStyle = .smart
 ) -> (messages: [[String: String]], effective: EffectiveLLMStrategy) {
   let effective = strategy ?? resolvedEffectiveLLMMode(
     configured: config.mode,
@@ -516,6 +550,22 @@ private func buildCorrectionPromptMessages(
     userSections.append(hasChinese ? "场景：终端命令行（必须单行，禁止换行和 Markdown）" : "Context: Terminal (keep single line, no markdown)")
   } else if effective == .codeEditorPolish {
     userSections.append(hasChinese ? "场景：代码编辑器（严保所有代码路径、标识符、版本号与英文术语）" : "Context: Code editor (preserve all identifiers, paths, and versions)")
+  }
+  switch punctuationStyle {
+  case .smart:
+    break
+  case .spaceOnPause:
+    userSections.append(
+      hasChinese
+        ? "标点要求：不要输出中文逗号「，」、句号「。」或分号「；」，语义停顿用单个空格分隔；仅保留问号/感叹号与代码/版本号/小数/路径。"
+        : "Punctuation: Omit routine commas and periods; separate pauses with a single space, keeping ?/! and technical tokens."
+    )
+  case .none:
+    userSections.append(
+      hasChinese
+        ? "标点要求：不要输出任何日常标点符号，仅保留代码、版本号、小数和路径中的技术符号。"
+        : "Punctuation: Omit all prose punctuation, keeping only technical symbols inside code, versions, numbers, and paths."
+    )
   }
   if config.sendWindowContext {
     let appWindow = [context.appName, context.windowTitle]
@@ -560,10 +610,16 @@ func buildLLMCorrectionRequestBody(
   context: CapturedContextSnapshot,
   glossary: [String],
   config: LLMCorrectionConfig,
-  strategy: EffectiveLLMStrategy? = nil
+  strategy: EffectiveLLMStrategy? = nil,
+  punctuationStyle: PunctuationStyle = .smart
 ) throws -> Data {
   let built = buildCorrectionPromptMessages(
-    transcript: transcript, context: context, glossary: glossary, config: config, strategy: strategy
+    transcript: transcript,
+    context: context,
+    glossary: glossary,
+    config: config,
+    strategy: strategy,
+    punctuationStyle: punctuationStyle
   )
   let trimmedModel = config.model.trimmingCharacters(in: .whitespacesAndNewlines)
   let responseFormat: [String: Any] = config.isLocalEndpoint
@@ -592,10 +648,16 @@ func buildOllamaNativeChatRequestBody(
   glossary: [String],
   config: LLMCorrectionConfig,
   strategy: EffectiveLLMStrategy? = nil,
-  keepAlive: String = "30m"
+  keepAlive: String = "30m",
+  punctuationStyle: PunctuationStyle = .smart
 ) throws -> Data {
   let built = buildCorrectionPromptMessages(
-    transcript: transcript, context: context, glossary: glossary, config: config, strategy: strategy
+    transcript: transcript,
+    context: context,
+    glossary: glossary,
+    config: config,
+    strategy: strategy,
+    punctuationStyle: punctuationStyle
   )
   let trimmedModel = config.model.trimmingCharacters(in: .whitespacesAndNewlines)
   let maxTokens = min(2_048, max(64, Int(Double(transcript.count) * 1.8) + 32))
@@ -1030,8 +1092,22 @@ private func llmEditDistanceWithinLimit(
   return previous[n] <= limit
 }
 
+private final class LLMNoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+  func urlSession(
+    _ session: URLSession,
+    task: URLSessionTask,
+    willPerformHTTPRedirection response: HTTPURLResponse,
+    newRequest request: URLRequest,
+    completionHandler: @escaping @Sendable (URLRequest?) -> Void
+  ) {
+    // Never automatically redirect LLM API calls (prevents HTTPS->HTTP downgrade & localhost SSRF with Bearer/transcripts).
+    completionHandler(nil)
+  }
+}
+
 private final class LLMSessionPool: @unchecked Sendable {
   private let lock = NSLock()
+  private let delegate = LLMNoRedirectDelegate()
   private var localSession: URLSession?
   private var remoteSession: URLSession?
 
@@ -1052,7 +1128,7 @@ private final class LLMSessionPool: @unchecked Sendable {
       sessionConfig.httpCookieStorage = nil
       sessionConfig.timeoutIntervalForRequest = requestTimeout
       sessionConfig.timeoutIntervalForResource = resourceTimeout
-      return (URLSession(configuration: sessionConfig), true)
+      return (URLSession(configuration: sessionConfig, delegate: delegate, delegateQueue: nil), true)
     }
 
     lock.lock()
@@ -1069,7 +1145,7 @@ private final class LLMSessionPool: @unchecked Sendable {
     sessionConfig.httpCookieStorage = nil
     sessionConfig.timeoutIntervalForRequest = 20.0
     sessionConfig.timeoutIntervalForResource = 25.0
-    let created = URLSession(configuration: sessionConfig)
+    let created = URLSession(configuration: sessionConfig, delegate: delegate, delegateQueue: nil)
     if isLocal {
       localSession = created
     } else {
@@ -1249,6 +1325,7 @@ func correctTranscriptWithLLM(
   apiKey: String,
   hasTranscriptGlossaryMatch: Bool? = nil,
   keepAlive: String = "30m",
+  punctuationStyle: PunctuationStyle = .smart,
   sessionConfiguration: URLSessionConfiguration? = nil
 ) async -> LLMCorrectionOutcome {
   let started = ProcessInfo.processInfo.systemUptime
@@ -1276,11 +1353,22 @@ func correctTranscriptWithLLM(
     let body: Data
     if ollamaURL != nil {
       body = try buildOllamaNativeChatRequestBody(
-        transcript: transcript, context: context, glossary: glossary, config: config, strategy: strategy, keepAlive: keepAlive
+        transcript: transcript,
+        context: context,
+        glossary: glossary,
+        config: config,
+        strategy: strategy,
+        keepAlive: keepAlive,
+        punctuationStyle: punctuationStyle
       )
     } else {
       body = try buildLLMCorrectionRequestBody(
-        transcript: transcript, context: context, glossary: glossary, config: config, strategy: strategy
+        transcript: transcript,
+        context: context,
+        glossary: glossary,
+        config: config,
+        strategy: strategy,
+        punctuationStyle: punctuationStyle
       )
     }
     let timeout = config.effectiveTimeout(forTranscriptLength: transcript.count)

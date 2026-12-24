@@ -290,7 +290,7 @@ final class LiveAudioSession: @unchecked Sendable {
   private var stagingSamples: [Float] = []
   private var samples: [Float] = []
   private var latestLevel: Double = 0
-  private var chunker = LivePauseChunker()
+  private var chunker = LivePauseChunker(configuration: .relaxedDictation)
   private var configObserver: NSObjectProtocol?
   private var configurationChanged = false
   private var isTapInstalled = false
@@ -311,6 +311,23 @@ final class LiveAudioSession: @unchecked Sendable {
   private var outputPeak: Float = 0
   private var outputSumSquares: Double = 0
   private var nonFiniteOutputSamples: Int = 0
+  private var drainScratch: [Float] = []
+  private var isRecoveringConfigChange = false
+  private var _onConfigurationInterrupted: (@Sendable (Bool) -> Void)?
+  /// Invoked when CoreAudio posts `.AVAudioEngineConfigurationChange` mid-recording:
+  /// `true` when capture recovered seamlessly on a rebuilt engine, `false` if recovery failed.
+  var onConfigurationInterrupted: (@Sendable (Bool) -> Void)? {
+    get {
+      lock.lock()
+      defer { lock.unlock() }
+      return _onConfigurationInterrupted
+    }
+    set {
+      lock.lock()
+      _onConfigurationInterrupted = newValue
+      lock.unlock()
+    }
+  }
 
   var startedAt: Date {
     lock.lock()
@@ -337,6 +354,7 @@ final class LiveAudioSession: @unchecked Sendable {
     self.targetDeviceID = deviceID
     self.captureMode = captureMode
     stagingSamples.reserveCapacity(16_000 * 2)
+    drainScratch.reserveCapacity(16_000 * 2)
     samples.reserveCapacity(16_000 * 15)
     conversionScratch.reserveCapacity(4_096)
   }
@@ -457,7 +475,9 @@ final class LiveAudioSession: @unchecked Sendable {
         try? inputNode.setVoiceProcessingEnabled(false)
       }
     }
-    if !usedPreparedEngine, let deviceID = targetDeviceID {
+    // When VPIO is active, `!overridesNonDefaultDevice` already proved `targetDeviceID` is the system default
+    // input that VPIO's aggregate device tracks; re-binding CurrentDevice on VPIO corrupts or disables it.
+    if !usedPreparedEngine, !vpActive, let deviceID = targetDeviceID {
       func bindDevice(_ id: AudioDeviceID) -> OSStatus {
         guard let audioUnit = inputNode.audioUnit else { return -1 }
         var currentDevice: AudioDeviceID = 0
@@ -519,28 +539,149 @@ final class LiveAudioSession: @unchecked Sendable {
     if !usedPreparedEngine {
       audioEngine.prepare()
     }
+    // Register configuration-change observer BEFORE `audioEngine.start()` so startup HFP transitions are never missed.
+    let observer = NotificationCenter.default.addObserver(
+      forName: .AVAudioEngineConfigurationChange,
+      object: audioEngine,
+      queue: nil
+    ) { [weak self] _ in
+      self?.handleEngineConfigurationChange()
+    }
+    lock.lock()
+    configObserver = observer
+    lock.unlock()
     do {
       try audioEngine.start()
-      let observer = NotificationCenter.default.addObserver(
-        forName: .AVAudioEngineConfigurationChange,
-        object: audioEngine,
-        queue: nil
-      ) { [weak self] _ in
-        guard let self else { return }
-        self.lock.lock()
-        self.configurationChanged = true
-        self.tapLock.lock()
-        self.latestLevel = 0
-        self.tapLock.unlock()
-        self.lock.unlock()
-      }
       lock.lock()
-      configObserver = observer
       _startedAt = Date()
       lock.unlock()
     } catch {
       _ = cancelAndStop()
       throw error
+    }
+  }
+
+  private func handleEngineConfigurationChange() {
+    lock.lock()
+    configurationChanged = true
+    let alreadyStopped: Bool = tapLock.withLock {
+      latestLevel = 0
+      return isStopped
+    }
+    let shouldRecover = !alreadyStopped && !isRecoveringConfigChange
+    if shouldRecover {
+      isRecoveringConfigChange = true
+    }
+    lock.unlock()
+    guard shouldRecover else { return }
+
+    // macOS stops AVAudioEngine automatically before posting AVAudioEngineConfigurationChange
+    // (e.g., AirPods A2DP<->HFP switch, USB mic unplug). Rebuild cleanly off the notification thread
+    // while preserving all already-recorded PCM samples.
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      self?.attemptMidRecordingRecovery()
+    }
+  }
+
+  private func attemptMidRecordingRecovery() {
+    lock.lock()
+    let stopped = tapLock.withLock { isStopped }
+    if stopped {
+      isRecoveringConfigChange = false
+      lock.unlock()
+      return
+    }
+    let oldEngine = audioEngine
+    let oldTapInstalled = isTapInstalled
+    let oldObserver = configObserver
+    isTapInstalled = false
+    configObserver = nil
+    audioEngine = nil
+    lock.unlock()
+
+    if let oldObserver {
+      NotificationCenter.default.removeObserver(oldObserver)
+    }
+    if oldTapInstalled {
+      oldEngine?.inputNode.removeTap(onBus: 0)
+    }
+    if oldEngine?.isRunning == true {
+      oldEngine?.stop()
+    }
+    oldEngine?.reset()
+
+    // Brief settle for CoreAudio route switch (e.g. AirPods HFP or fallback to built-in mic).
+    Thread.sleep(forTimeInterval: 0.12)
+
+    lock.lock()
+    let stoppedDuringSettle = tapLock.withLock { isStopped }
+    let callback = _onConfigurationInterrupted
+    if stoppedDuringSettle {
+      isRecoveringConfigChange = false
+      lock.unlock()
+      return
+    }
+    lock.unlock()
+
+    let rebuilt = AVAudioEngine()
+    let inputNode = rebuilt.inputNode
+    let format = inputNode.outputFormat(forBus: 0)
+    guard format.sampleRate > 0, format.channelCount > 0,
+          let updatedResampler = MonoPCMResampler(inputSampleRate: format.sampleRate, targetSampleRate: 16_000) else {
+      lock.lock()
+      isRecoveringConfigChange = false
+      lock.unlock()
+      callback?(false)
+      return
+    }
+
+    let tapBufferFrames = AVAudioFrameCount(max(256, min(2_048, Int((format.sampleRate * 0.02).rounded()))))
+    inputNode.installTap(onBus: 0, bufferSize: tapBufferFrames, format: nil) { [weak self] buffer, _ in
+      self?.ingestTapBuffer(buffer)
+    }
+    rebuilt.prepare()
+    let newObserver = NotificationCenter.default.addObserver(
+      forName: .AVAudioEngineConfigurationChange,
+      object: rebuilt,
+      queue: nil
+    ) { [weak self] _ in
+      self?.handleEngineConfigurationChange()
+    }
+
+    do {
+      try rebuilt.start()
+      lock.lock()
+      let stoppedAfterStart = tapLock.withLock { isStopped }
+      if stoppedAfterStart {
+        isRecoveringConfigChange = false
+        lock.unlock()
+        NotificationCenter.default.removeObserver(newObserver)
+        rebuilt.inputNode.removeTap(onBus: 0)
+        rebuilt.stop()
+        rebuilt.reset()
+        return
+      }
+      tapLock.lock()
+      resampler = updatedResampler
+      recordedInputSampleRate = format.sampleRate
+      recordedInputChannelCount = Int(format.channelCount)
+      voiceProcessingActive = false
+      tapLock.unlock()
+      audioEngine = rebuilt
+      isTapInstalled = true
+      configObserver = newObserver
+      isRecoveringConfigChange = false
+      lock.unlock()
+      callback?(true)
+    } catch {
+      NotificationCenter.default.removeObserver(newObserver)
+      rebuilt.inputNode.removeTap(onBus: 0)
+      rebuilt.stop()
+      rebuilt.reset()
+      lock.lock()
+      isRecoveringConfigChange = false
+      lock.unlock()
+      callback?(false)
     }
   }
 
@@ -650,13 +791,18 @@ final class LiveAudioSession: @unchecked Sendable {
 
   @discardableResult
   private func drainStagingLocked() -> Bool {
+    drainScratch.removeAll(keepingCapacity: true)
     tapLock.lock()
     let stopped = isStopped
     if !stagingSamples.isEmpty {
-      samples.append(contentsOf: stagingSamples)
-      stagingSamples.removeAll(keepingCapacity: true)
+      // O(1) buffer swap under tapLock so multi-MB `samples` reallocations never stall CoreAudio's tap thread.
+      swap(&stagingSamples, &drainScratch)
     }
     tapLock.unlock()
+    if !drainScratch.isEmpty {
+      samples.append(contentsOf: drainScratch)
+      drainScratch.removeAll(keepingCapacity: true)
+    }
     return stopped
   }
 
@@ -756,8 +902,14 @@ final class LiveAudioSession: @unchecked Sendable {
     let engineToTearDown: AVAudioEngine? = canRecycle ? nil : audioEngine
     audioEngine = nil
     samples.removeAll(keepingCapacity: false)
+    drainScratch.removeAll(keepingCapacity: false)
     lock.unlock()
-    engineToTearDown?.reset()
+    if let engineToTearDown {
+      let box = RecycledEngineBox(engineToTearDown)
+      DispatchQueue.global(qos: .utility).async {
+        box.engine.reset()
+      }
+    }
     return LiveStopSnapshot(
       allSamples: all,
       committedSampleCount: committed,
@@ -778,16 +930,23 @@ final class LiveAudioSession: @unchecked Sendable {
     resampler = nil
     conversionScratch.removeAll(keepingCapacity: false)
     samples.removeAll(keepingCapacity: false)
+    drainScratch.removeAll(keepingCapacity: false)
     tapLock.lock()
+    let hadTapFrames = tapCallbackCount > 0
     stagingSamples.removeAll(keepingCapacity: false)
     latestLevel = 0
     tapLock.unlock()
-    let canRecycle = wasRunning && audioEngine != nil && !configurationChanged && !captureMode.usesVoiceProcessing
+    let canRecycle = wasRunning && hadTapFrames && audioEngine != nil && !configurationChanged && !captureMode.usesVoiceProcessing
     let recycled: AVAudioEngine? = canRecycle ? audioEngine : nil
     let engineToTearDown: AVAudioEngine? = canRecycle ? nil : audioEngine
     audioEngine = nil
     lock.unlock()
-    engineToTearDown?.reset()
+    if let engineToTearDown {
+      let box = RecycledEngineBox(engineToTearDown)
+      DispatchQueue.global(qos: .utility).async {
+        box.engine.reset()
+      }
+    }
     return recycled
   }
 
@@ -802,16 +961,17 @@ final class LiveAudioSession: @unchecked Sendable {
     isTapInstalled = false
     let observer = configObserver
     configObserver = nil
+    let currentEngine = audioEngine
     lock.unlock()
     if let observer {
       NotificationCenter.default.removeObserver(observer)
     }
     if shouldRemoveTap {
-      audioEngine?.inputNode.removeTap(onBus: 0)
+      currentEngine?.inputNode.removeTap(onBus: 0)
     }
-    let wasRunning = audioEngine?.isRunning ?? false
+    let wasRunning = currentEngine?.isRunning ?? false
     if wasRunning {
-      audioEngine?.stop()
+      currentEngine?.stop()
     }
     return wasRunning || wasSynthetic
   }

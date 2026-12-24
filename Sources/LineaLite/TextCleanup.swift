@@ -140,31 +140,241 @@ func cleanedTranscript(_ value: String) -> String {
   return value.split(whereSeparator: isCleanedWhitespace).joined(separator: " ")
 }
 
+enum PunctuationStyle: String, CaseIterable, Codable, Sendable {
+  case smart
+  case spaceOnPause
+  case none
+
+  var title: String {
+    switch self {
+    case .smart: "智能标点（去停顿碎标点）"
+    case .spaceOnPause: "停顿转空格（无逗号句号）"
+    case .none: "无标点（保留技术符号）"
+    }
+  }
+
+  var shortTitle: String {
+    switch self {
+    case .smart: "智能标点"
+    case .spaceOnPause: "停顿转空格"
+    case .none: "无标点"
+    }
+  }
+
+  var caption: String {
+    switch self {
+    case .smart: "保留语义断句与问号，自动消除口语停顿产生的多余逗号和句号"
+    case .spaceOnPause: "用空格替代中文逗号、句号和分号，保留问号/感叹号与代码/版本号/小数"
+    case .none: "去除日常标点，仅保留英文空格与代码、版本号、路径、小数"
+    }
+  }
+}
+
+private let hesitationPeriodExpression = try! NSRegularExpression(
+  pattern: #"(?:把|给|被|让|向|从|对|跟|和|与|的|地|得|在|将|因为|所以|但是|不过|如果|虽然|而且|或者|其实|另外|其中|觉得|认为|我想|我要|我把|需要|应该|可以|就是说|就是)(。)\s*(?=[\p{Han}A-Za-z0-9])"#
+)
+private let hesitationCommaExpression = try! NSRegularExpression(
+  pattern: #"(?:^|[\p{Han}A-Za-z0-9\s])(?:把|给|被|让|向|从|对|跟|和|与|的|地|得|将)(，)\s*(?=[\p{Han}A-Za-z0-9])"#
+)
+private let protectedNumberTokenExpression = try! NSRegularExpression(
+  pattern: #"(?<![A-Za-z0-9_])(?:v?\d+(?:\.\d+)+|\d{1,3}(?:,\d{3})+)(?![A-Za-z0-9_])"#
+)
+private let lineListPrefixExpression = try! NSRegularExpression(
+  pattern: #"(?:^|\n)[ \t]*\d+\.[ \t]+"#
+)
+
+func smoothedPausePunctuation(_ text: String) -> String {
+  guard !text.isEmpty, !text.contains("```"),
+        text.contains("。") || text.contains("，") else {
+    return text
+  }
+  var result = text
+  if result.contains("。") {
+    let matches = unquotedMatches(hesitationPeriodExpression, in: result)
+    for match in matches.reversed() {
+      guard let pRange = Range(match.range(at: 1), in: result) else { continue }
+      result.replaceSubrange(pRange, with: "")
+    }
+  }
+  if result.contains("，") {
+    let matches = unquotedMatches(hesitationCommaExpression, in: result)
+    for match in matches.reversed() {
+      guard let cRange = Range(match.range(at: 1), in: result) else { continue }
+      result.replaceSubrange(cRange, with: "")
+    }
+  }
+  return result
+}
+
+private func trimmedPathProtectedEnd(in slice: Substring, defaultEnd: String.Index) -> String.Index {
+  guard !slice.contains("://") && !slice.contains("?"),
+        let lastSlash = slice.lastIndex(where: { $0 == "/" || $0 == "\\" }) else {
+    return defaultEnd
+  }
+  let segment = slice[slice.index(after: lastSlash)...]
+  // If the final path segment has an ASCII file extension (e.g. "main.swift和3.14", "a一b.swift和foo",
+  // "README.md文档"), trim trailing Chinese prose starting right after the extension.
+  var search = segment.startIndex
+  while let dot = segment[search...].firstIndex(of: ".") {
+    let afterDot = segment.index(after: dot)
+    if afterDot < segment.endIndex,
+       let ch = segment[afterDot].asciiValue,
+       (65...90).contains(ch) || (97...122).contains(ch) {
+      let extTail = segment[afterDot...]
+      if let firstHan = extTail.firstIndex(where: { $0.unicodeScalars.contains(where: isHanScalar) }) {
+        return firstHan
+      }
+      return defaultEnd
+    }
+    search = afterDot
+  }
+  // Otherwise, for ASCII slash tokens without an extension (e.g. "CI/CD流程", "feature/login分支"),
+  // trim trailing Chinese prose while preserving genuine CJK path segments ("docs/中文", "feature/优化1").
+  if let first = segment.first, first.isASCII,
+     let firstHan = segment.firstIndex(where: { $0.unicodeScalars.contains(where: isHanScalar) }) {
+    return firstHan
+  }
+  return defaultEnd
+}
+
+func applyPunctuationStyle(
+  _ text: String,
+  style: PunctuationStyle,
+  cjkLatinSpacing: Bool = false
+) -> String {
+  guard !text.isEmpty, !text.contains("```") else { return text }
+  guard style != .smart else {
+    let smoothed = smoothedPausePunctuation(text)
+    return cjkLatinSpacing ? formattedCJKSpacing(smoothed) : smoothed
+  }
+
+  var protected: [Range<String.Index>] = []
+  let fullNSRange = NSRange(text.startIndex..., in: text)
+  if containsQuoteOpener(text) {
+    for match in quotedNumberExpression.matches(in: text, range: fullNSRange) {
+      if let r = Range(match.range, in: text) { protected.append(r) }
+    }
+  }
+  if text.utf8.contains(0x2F) || text.utf8.contains(0x5C) {
+    for match in cjkSpacingProtectedPathExpression.matches(in: text, range: fullNSRange) {
+      guard let rawRange = Range(match.range, in: text) else { continue }
+      let end = trimmedPathProtectedEnd(in: text[rawRange], defaultEnd: rawRange.upperBound)
+      if rawRange.lowerBound < end { protected.append(rawRange.lowerBound..<end) }
+    }
+  }
+  for match in protectedNumberTokenExpression.matches(in: text, range: fullNSRange) {
+    if let r = Range(match.range, in: text) { protected.append(r) }
+  }
+  for match in lineListPrefixExpression.matches(in: text, range: fullNSRange) {
+    if let r = Range(match.range, in: text) { protected.append(r) }
+  }
+
+  func isProtected(_ idx: String.Index) -> Bool {
+    protected.contains { idx >= $0.lowerBound && idx < $0.upperBound }
+  }
+
+  let pauseCJKSymbols: Set<Character> = ["，", "。", "；", "、"]
+  let allCJKSymbols: Set<Character> = ["，", "。", "；", "、", "：", "？", "！"]
+
+  var output = ""
+  output.reserveCapacity(text.count)
+  var index = text.startIndex
+  while index < text.endIndex {
+    let ch = text[index]
+    let next = text.index(after: index)
+    if isProtected(index) {
+      output.append(ch)
+      index = next
+      continue
+    }
+    switch style {
+    case .smart:
+      output.append(ch)
+    case .spaceOnPause:
+      let isProsePeriod = ch == "." && isSentenceEnding(in: text, at: index)
+      if pauseCJKSymbols.contains(ch) || ch == "," || ch == ";" || isProsePeriod {
+        if let last = output.last, last != " ", last != "\n" {
+          output.append(" ")
+        }
+      } else {
+        output.append(ch)
+      }
+    case .none:
+      let isProsePeriod = ch == "." && isSentenceEnding(in: text, at: index)
+      if allCJKSymbols.contains(ch) || ch == "," || ch == ";" || ch == "?" || ch == "!" || isProsePeriod {
+        // Keep word separation when removing punctuation between two ASCII words.
+        let prevIsASCIIWord = output.last?.unicodeScalars.last.map { isASCIIAlnumScalar($0.value) } == true
+        let nextIsASCIIWord = next < text.endIndex
+          && (text[next].unicodeScalars.first.map { isASCIIAlnumScalar($0.value) } == true)
+        if prevIsASCIIWord && nextIsASCIIWord {
+          output.append(" ")
+        }
+      } else {
+        output.append(ch)
+      }
+    }
+    index = next
+  }
+
+  let normalizedLines = output
+    .components(separatedBy: "\n")
+    .map { line -> String in
+      var collapsed = ""
+      collapsed.reserveCapacity(line.count)
+      var prevSpace = true
+      for ch in line {
+        if ch == " " || ch == "\t" {
+          if !prevSpace {
+            collapsed.append(" ")
+            prevSpace = true
+          }
+        } else {
+          collapsed.append(ch)
+          prevSpace = false
+        }
+      }
+      if collapsed.last == " " { collapsed.removeLast() }
+      return collapsed
+    }
+    .joined(separator: "\n")
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+
+  return cjkLatinSpacing ? formattedCJKSpacing(normalizedLines) : normalizedLines
+}
+
 func formattedTranscript(
   _ value: String,
   paragraphBreaks: Bool = true,
   removeFillerWords: Bool = false,
-  cjkLatinSpacing: Bool = false
+  cjkLatinSpacing: Bool = false,
+  punctuationStyle: PunctuationStyle = .smart
 ) -> String {
   autoreleasepool {
-    let base = formattedTranscriptBody(value, paragraphBreaks: paragraphBreaks, removeFillerWords: removeFillerWords)
-    return cjkLatinSpacing ? formattedCJKSpacing(base) : base
+    let base = formattedTranscriptBody(
+      value,
+      paragraphBreaks: paragraphBreaks,
+      removeFillerWords: removeFillerWords,
+      punctuationStyle: punctuationStyle
+    )
+    return applyPunctuationStyle(base, style: punctuationStyle, cjkLatinSpacing: cjkLatinSpacing)
   }
 }
 
 private func formattedTranscriptBody(
   _ value: String,
   paragraphBreaks: Bool,
-  removeFillerWords: Bool
+  removeFillerWords: Bool,
+  punctuationStyle: PunctuationStyle
 ) -> String {
   // Preformatted code is literal, including indentation and line breaks.
   if value.contains("```") {
     return paragraphBreaks ? value.trimmingCharacters(in: .whitespacesAndNewlines) : cleanedTranscript(value)
   }
   let defillered = removeFillerWords ? strippedStandaloneFillerWordsBody(value) : value
-  let rawTrimmed = defillered.trimmingCharacters(in: .whitespacesAndNewlines)
+  let smoothed = smoothedPausePunctuation(defillered)
+  let rawTrimmed = smoothed.trimmingCharacters(in: .whitespacesAndNewlines)
   let preserveExpressiveEnding = rawTrimmed.last.map(expressiveEndings.contains) ?? false
-  let value = normalizedDeveloperIdentifiers(defillered)
+  let value = normalizedDeveloperIdentifiers(smoothed)
   let structured = paragraphBreaks ? expandedLayoutCommands(value) : value
   let cleaned = normalizedPunctuationSpacing(cleanedTranscript(value))
   guard !cleaned.isEmpty else { return "" }
@@ -197,7 +407,10 @@ private func formattedTranscriptBody(
          let list = formattedExplicitList(section) {
         return list
       }
-      return section.components(separatedBy: "\n").map(formatSentenceSequence).joined(separator: "\n")
+      if punctuationStyle == .smart {
+        return section.components(separatedBy: "\n").map(formatSentenceSequence).joined(separator: "\n")
+      }
+      return section.components(separatedBy: "\n").map(cleanedTranscript).joined(separator: "\n")
     }
     .joined(separator: paragraphBreaks && sections.count > 1 ? "\n\n" : "")
   let result = paragraphBreaks ? groupedLongParagraphs(formatted) : formatted
@@ -618,15 +831,21 @@ private func formattedNumberedList(_ text: String) -> String? {
 
   var lines: [String] = []
   let firstGroup = matches[0].range(at: 1).location == NSNotFound ? 2 : 1
-  let firstRange = Range(matches[0].range(at: firstGroup), in: text)!
+  guard let firstRange = Range(matches[0].range(at: firstGroup), in: text) else { return nil }
   let heading = String(text[..<firstRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
   guard heading.isEmpty || heading.hasSuffix(":") || heading.hasSuffix("：")
     || declaredListCount(in: heading) != nil else { return nil }
   if !heading.isEmpty { lines.append(heading) }
   for (index, match) in matches.enumerated() {
-    let start = Range(match.range, in: text)!.upperBound
-    let end = index + 1 < matches.count
-      ? Range(matches[index + 1].range, in: text)!.lowerBound : text.endIndex
+    guard let matchRange = Range(match.range, in: text) else { return nil }
+    let start = matchRange.upperBound
+    let end: String.Index
+    if index + 1 < matches.count {
+      guard let nextRange = Range(matches[index + 1].range, in: text) else { return nil }
+      end = nextRange.lowerBound
+    } else {
+      end = text.endIndex
+    }
     let item = trimmedListItem(String(text[start..<end]))
     guard let initial = item.first else { return nil }
     if numbers[index].count > 1, !text[text.index(before: start)].isWhitespace,
@@ -735,9 +954,13 @@ private func formattedInlineList(_ text: String) -> String? {
   for (index, match) in matches.enumerated() {
     guard let markerRange = Range(match.range, in: text),
           let numRange = Range(match.range(at: 1), in: text) else { return nil }
-    let itemEnd = index + 1 < matches.count
-      ? Range(matches[index + 1].range, in: text)!.lowerBound
-      : text.endIndex
+    let itemEnd: String.Index
+    if index + 1 < matches.count {
+      guard let nextRange = Range(matches[index + 1].range, in: text) else { return nil }
+      itemEnd = nextRange.lowerBound
+    } else {
+      itemEnd = text.endIndex
+    }
     let rawTail = text[markerRange.upperBound..<itemEnd]
     let item = trimmedListItem(String(rawTail))
     guard !item.isEmpty else { return nil }
@@ -775,9 +998,13 @@ private func formattedSpokenList(_ text: String) -> String? {
   var items: [String] = []
   for (index, match) in matches.enumerated() {
     guard let fullMarkerRange = Range(match.range, in: text) else { return nil }
-    let itemEnd = index + 1 < matches.count
-      ? Range(matches[index + 1].range, in: text)!.lowerBound
-      : text.endIndex
+    let itemEnd: String.Index
+    if index + 1 < matches.count {
+      guard let nextRange = Range(matches[index + 1].range, in: text) else { return nil }
+      itemEnd = nextRange.lowerBound
+    } else {
+      itemEnd = text.endIndex
+    }
     let body = trimmedListItem(String(text[fullMarkerRange.upperBound..<itemEnd]))
     guard !body.isEmpty else { return nil }
     items.append(body)
@@ -1133,19 +1360,7 @@ func formattedCJKSpacing(_ text: String) -> String {
   if text.utf8.contains(0x2F) || text.utf8.contains(0x5C) { // '/' or '\'
     for match in cjkSpacingProtectedPathExpression.matches(in: text, range: fullNSRange) {
       guard let rawRange = Range(match.range, in: text) else { continue }
-      let slice = text[rawRange]
-      // Trim trailing Chinese prose immediately following an ASCII extension (e.g. "src/main.swift和")
-      // OR an ASCII slash token (e.g. "CI/CD流程", "A/B测试", "feature/login分支"), while preserving
-      // URLs ("https://.../s?q=中文123") and genuine CJK-named path segments ("docs/中文", "docs/中文/README.md").
-      var end = rawRange.upperBound
-      if !slice.contains("://") && !slice.contains("?"),
-         let lastDotOrSlash = slice.lastIndex(where: { $0 == "." || $0 == "/" || $0 == "\\" }) {
-        let tail = slice[slice.index(after: lastDotOrSlash)...]
-        if let firstASCII = tail.first, firstASCII.isASCII,
-           let firstHan = tail.firstIndex(where: { $0.unicodeScalars.contains(where: isHanScalar) }) {
-          end = firstHan
-        }
-      }
+      let end = trimmedPathProtectedEnd(in: text[rawRange], defaultEnd: rawRange.upperBound)
       if rawRange.lowerBound < end {
         protected.append(rawRange.lowerBound..<end)
       }

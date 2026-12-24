@@ -179,7 +179,8 @@ struct LineaInkButtonStyle: ButtonStyle {
   func makeBody(configuration: Configuration) -> some View {
     let theme = LineaTheme(scheme: colorScheme)
     let bg = danger ? theme.danger : (hovered ? theme.actionHover : theme.action)
-    let fg = danger ? Color.white : theme.actionContrast
+    // In Dark Mode, theme.danger (#EE7F78) needs dark ink (#141310, 7.4:1 AAA) instead of white (2.64:1 fail).
+    let fg = danger ? (colorScheme == .dark ? theme.actionContrast : Color.white) : theme.actionContrast
 
     configuration.label
       .font(.system(size: compact ? 12 : 12.5, weight: .medium))

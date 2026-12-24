@@ -44,6 +44,33 @@ func runInputRegressionTests() async throws {
     let afterHuge = setPasteboardText("dictated", on: board)!
     precondition(!capped.restore(to: board, ifUnchangedSince: afterHuge))
     precondition(board.string(forType: .string) == "dictated")
+
+    // Concealed/password-manager clipboard items must NEVER be snapshotted or resurrected.
+    let secretItem = NSPasteboardItem()
+    secretItem.setString("s3cr3t-passw0rd", forType: .string)
+    secretItem.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+    board.clearContents()
+    precondition(board.writeObjects([secretItem]))
+    let concealedSnapshot = PasteboardSnapshot(pasteboard: board)
+    precondition(concealedSnapshot.containsConcealedOrTransient)
+    let afterSecret = setPasteboardText("dictated text", on: board, transient: true)!
+    precondition(!concealedSnapshot.restore(to: board, ifUnchangedSince: afterSecret))
+    precondition(board.string(forType: .string) == "dictated text")
+
+    // Retina screenshot item (compact PNG + huge redundant TIFF): skip redundant TIFF and preserve PNG cleanly.
+    let pngBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4])
+    let hugeTiffBytes = Data(repeating: 0xEE, count: 256)
+    let screenshotItem = NSPasteboardItem()
+    screenshotItem.setData(pngBytes, forType: .png)
+    screenshotItem.setData(hugeTiffBytes, forType: .tiff)
+    board.clearContents()
+    precondition(board.writeObjects([screenshotItem]))
+    let screenshotSnapshot = PasteboardSnapshot(pasteboard: board, maximumBytes: 128)
+    precondition(!screenshotSnapshot.exceededSizeLimit)
+    let afterShot = setPasteboardText("temporary dictation", on: board, transient: true)!
+    precondition(screenshotSnapshot.restore(to: board, ifUnchangedSince: afterShot))
+    precondition(board.data(forType: .png) == pngBytes)
+    precondition(board.data(forType: .tiff) != hugeTiffBytes)
   }
   let shortcut = CustomShortcut(keyCode: 2, modifiers: NSEvent.ModifierFlags([.control, .option]).rawValue,
                                 keyLabel: "D")
@@ -52,6 +79,21 @@ func runInputRegressionTests() async throws {
   precondition(applyWorkspaceVocabulary(to: "模型使用鲲三 A S R", entries: defaultDeveloperVocabulary) == "模型使用Qwen3-ASR")
   precondition(NSEvent.ModifierFlags.option.rawValue & PushToTalkShortcut.rightOption.deviceMask == 0)
   precondition((NSEvent.ModifierFlags.option.rawValue | 0x40) & PushToTalkShortcut.rightOption.deviceMask != 0)
+  // macOS screenshot shortcuts (Cmd+Shift+3/4/5 -> keyCodes 20/21/23) are blocked; Cmd+Shift+F/H/G (3/4/5) remain valid.
+  for screenshotCode: UInt16 in [20, 21, 23] {
+    precondition(!CustomShortcut(keyCode: screenshotCode, modifiers: NSEvent.ModifierFlags([.command, .shift]).rawValue, keyLabel: "Shot").isValid)
+  }
+  for validLetterCode: UInt16 in [3, 4, 5] {
+    precondition(CustomShortcut(keyCode: validLetterCode, modifiers: NSEvent.ModifierFlags([.command, .shift]).rawValue, keyLabel: "Key").isValid)
+  }
+  // Modifier-only shortcut rejects chords with unrelated modifiers held and supports virtual/KVM fallback.
+  let rightOptFlags = NSEvent.ModifierFlags(rawValue: NSEvent.ModifierFlags.option.rawValue | PushToTalkShortcut.rightOption.deviceMask)
+  let cmdPlusRightOptFlags = NSEvent.ModifierFlags(rawValue: rightOptFlags.rawValue | NSEvent.ModifierFlags.command.rawValue)
+  precondition(modifierKeyPressed(keyCode: 61, flags: cmdPlusRightOptFlags, currentlyPressed: false, shortcut: .rightOption) == nil)
+  precondition(modifierKeyPressed(keyCode: 61, flags: rightOptFlags, currentlyPressed: false, shortcut: .rightOption) == true)
+  precondition(modifierKeyPressed(keyCode: 61, flags: .option, currentlyPressed: false, shortcut: .rightOption) == true, "Virtual/KVM fallback without side bits")
+  let leftOptFlags = NSEvent.ModifierFlags(rawValue: NSEvent.ModifierFlags.option.rawValue | PushToTalkShortcut.rightOption.leftDeviceMask)
+  precondition(modifierKeyPressed(keyCode: 61, flags: leftOptFlags, currentlyPressed: false, shortcut: .rightOption) == false)
   precondition(!CustomShortcut(keyCode: 9, modifiers: NSEvent.ModifierFlags.command.rawValue,
                               keyLabel: "V").isValid)
   precondition(!CustomShortcut(keyCode: 2, modifiers: 0, keyLabel: "D").isValid)

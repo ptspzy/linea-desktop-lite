@@ -47,12 +47,16 @@ struct TeamDistributionConfig: Codable, Equatable, Sendable {
     appSupportRoot: URL = defaultQwenModelsRootURL.deletingLastPathComponent(),
     bundleResourceURL: URL? = Bundle.main.resourceURL
   ) -> TeamDistributionConfig? {
+    // Signed bundle config takes precedence over user-writable Application Support to prevent local shadowing.
     let candidates = [
-      appSupportRoot.appendingPathComponent("team-config.json"),
       bundleResourceURL?.appendingPathComponent("team-config.json"),
+      appSupportRoot.appendingPathComponent("team-config.json"),
     ].compactMap { $0 }
     for url in candidates {
-      guard FileManager.default.fileExists(atPath: url.path),
+      guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+            values.isRegularFile == true,
+            values.isSymbolicLink != true,
+            let size = values.fileSize, size > 0, size <= 64 * 1024,
             let data = try? Data(contentsOf: url),
             data.count <= 64 * 1024,
             let decoded = try? JSONDecoder().decode(TeamDistributionConfig.self, from: data) else {
@@ -325,6 +329,14 @@ enum ModelDownloader {
     let existingAfterCheck = ((try? fileManager.attributesOfItem(atPath: partURL.path))?[.size] as? NSNumber)?.intValue
     let alreadyDownloadedFull = existingAfterCheck == artifact.size
     if !alreadyDownloadedFull {
+      let remainingBytes = max(Int64(0), Int64(artifact.size) - resumeOffset)
+      if let avail = try? downloadsDir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        .volumeAvailableCapacityForImportantUsage,
+         avail > 0,
+         avail < remainingBytes + 64 * 1024 * 1024 {
+        let needMB = (remainingBytes + 64 * 1024 * 1024) / (1024 * 1024)
+        throw ModelDownloadError.ioFailure("磁盘剩余空间不足（至少需要约 \(needMB) MB）")
+      }
       progress(ModelDownloadProgress(
         artifact: artifact,
         receivedBytes: resumeOffset,
@@ -342,7 +354,14 @@ enum ModelDownloader {
         maxRedirects: maxRedirects,
         progress: progress
       )
-      try await transfer.run(configuration: configuration)
+      do {
+        try await transfer.run(configuration: configuration)
+      } catch let err as ModelDownloadError {
+        if case .sizeMismatch = err {
+          try? fileManager.removeItem(at: partURL)
+        }
+        throw err
+      }
     }
 
     try Task.checkCancellation()
@@ -518,13 +537,19 @@ private final class ModelFileTransfer: NSObject, URLSessionDataDelegate, @unchec
   ) {
     let next: URLRequest? = lock.withLock {
       redirects += 1
+      let initialWasHTTPS = url.scheme?.lowercased() == "https"
       guard redirects <= maxRedirects,
             let nextURL = newRequest.url,
-            (try? ModelDownloader.validatedDownloadURL(nextURL.absoluteString, allowPrivateHTTP: allowPrivateHTTP)) != nil else {
+            let validated = try? ModelDownloader.validatedDownloadURL(
+              nextURL.absoluteString,
+              allowPrivateHTTP: allowPrivateHTTP && !initialWasHTTPS
+            ),
+            let nextHost = validated.host?.lowercased(),
+            allowPrivateHTTP || !ModelDownloader.isPrivateOrLocalHost(nextHost) else {
         failure = ModelDownloadError.invalidRedirect
         return nil
       }
-      return makeRequest(for: nextURL)
+      return makeRequest(for: validated)
     }
     completionHandler(next)
   }
@@ -549,19 +574,55 @@ private final class ModelFileTransfer: NSObject, URLSessionDataDelegate, @unchec
         failure = ModelDownloadError.httpError(http.statusCode)
         return .cancel
       }
+      if let encoding = http.value(forHTTPHeaderField: "Content-Encoding")?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+         !encoding.isEmpty, encoding != "identity" {
+        failure = ModelDownloadError.invalidRedirect
+        return .cancel
+      }
       let expectedTotal = Int64(artifact.size)
       let contentLength = response.expectedContentLength
       if http.statusCode == 200, contentLength > 0, contentLength != expectedTotal {
+        try? FileManager.default.removeItem(at: destinationURL)
         failure = ModelDownloadError.sizeMismatch(expected: expectedTotal, actual: contentLength)
         return .cancel
       }
-      if http.statusCode == 206, contentLength > 0, resumeOffset + contentLength != expectedTotal {
-        failure = ModelDownloadError.sizeMismatch(expected: expectedTotal, actual: resumeOffset + contentLength)
-        return .cancel
+      if http.statusCode == 206 {
+        if let contentRange = http.value(forHTTPHeaderField: "Content-Range") {
+          // Validate standard "bytes <start>-<end>/<total>" so misbehaving proxies cannot corrupt offsets.
+          let trimmedRange = contentRange.trimmingCharacters(in: .whitespaces)
+          guard trimmedRange.lowercased().hasPrefix("bytes ") else {
+            try? FileManager.default.removeItem(at: destinationURL)
+            failure = ModelDownloadError.sizeMismatch(expected: expectedTotal, actual: resumeOffset)
+            return .cancel
+          }
+          let spec = String(trimmedRange.dropFirst(6))
+          let slashParts = spec.split(separator: "/", maxSplits: 1)
+          let dashParts = slashParts.first?.split(separator: "-", maxSplits: 1) ?? []
+          guard slashParts.count == 2, dashParts.count == 2,
+                let startByte = Int64(dashParts[0]),
+                let endByte = Int64(dashParts[1]),
+                let totalBytes = Int64(slashParts[1]),
+                startByte == resumeOffset,
+                totalBytes == expectedTotal,
+                endByte >= startByte else {
+            try? FileManager.default.removeItem(at: destinationURL)
+            failure = ModelDownloadError.sizeMismatch(expected: expectedTotal, actual: resumeOffset)
+            return .cancel
+          }
+        }
+        if contentLength > 0, resumeOffset + contentLength != expectedTotal {
+          try? FileManager.default.removeItem(at: destinationURL)
+          failure = ModelDownloadError.sizeMismatch(expected: expectedTotal, actual: resumeOffset + contentLength)
+          return .cancel
+        }
       }
       do {
         let fm = FileManager.default
-        if http.statusCode == 206 && resumeOffset > 0 && fm.fileExists(atPath: destinationURL.path) {
+        if http.statusCode == 206 && resumeOffset > 0 {
+          guard fm.fileExists(atPath: destinationURL.path) else {
+            failure = ModelDownloadError.ioFailure("断点缓存文件已失效，请重新下载")
+            return .cancel
+          }
           let handle = try FileHandle(forWritingTo: destinationURL)
           try handle.seekToEnd()
           output = handle
@@ -595,6 +656,9 @@ private final class ModelFileTransfer: NSObject, URLSessionDataDelegate, @unchec
       guard failure == nil, !cancelled else { return nil }
       let expectedTotal = Int64(artifact.size)
       guard Int64(chunk.count) <= expectedTotal - received else {
+        try? output?.close()
+        output = nil
+        try? FileManager.default.removeItem(at: destinationURL)
         failure = ModelDownloadError.sizeMismatch(expected: expectedTotal, actual: received + Int64(chunk.count))
         dataTask.cancel()
         return nil

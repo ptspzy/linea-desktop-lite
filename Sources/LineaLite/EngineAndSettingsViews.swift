@@ -13,6 +13,7 @@ struct ModelEnginePageView: View {
   @ObservedObject var viewModel: DashboardViewModel
 
   @State private var selectedTab: EngineTab = .asr
+  @State private var selectedMirror: ModelDownloadMirror = .hfMirror
   @State private var customMirrorInput: String = ""
   @State private var customMirrorError: String? = nil
   @State private var llmBaseURL: String = ""
@@ -64,6 +65,7 @@ struct ModelEnginePageView: View {
     }
     .lineaSoftScrollEdge()
     .onAppear {
+      selectedMirror = viewModel.downloadSource.mirror
       customMirrorInput = viewModel.downloadSource.customBaseURL
       syncLLMFieldsFromModel()
       if viewModel.expandLLMConfig {
@@ -78,7 +80,15 @@ struct ModelEnginePageView: View {
         viewModel.expandLLMConfig = false
       }
     }
-    .onChange(of: viewModel.downloadSource) { customMirrorInput = $0.customBaseURL }
+    .onChange(of: viewModel.downloadSource) { updated in
+      // Only sync from ViewModel when the user isn't mid-edit entering a new custom mirror URL.
+      if !(selectedMirror == .customTeam && updated.mirror != .customTeam && !customMirrorInput.isEmpty) {
+        selectedMirror = updated.mirror
+      }
+      if !updated.customBaseURL.isEmpty || selectedMirror != .customTeam {
+        customMirrorInput = updated.customBaseURL
+      }
+    }
     .onChange(of: viewModel.llmConfig) { _ in syncLLMFieldsFromModel() }
     .onChange(of: viewModel.llmAPIKey) { llmAPIKey = $0 }
     .alert(
@@ -123,6 +133,7 @@ struct ModelEnginePageView: View {
             installed: viewModel.installedModels[profile],
             isActive: viewModel.selectedModelProfile == profile
               && viewModel.installedModels[profile] != nil,
+            isRecommended: viewModel.hardwareRecommendation.profile == profile,
             activeDownload: viewModel.activeDownload?.artifact.profile == profile
               ? viewModel.activeDownload
               : nil,
@@ -138,10 +149,11 @@ struct ModelEnginePageView: View {
             }(),
             onSelect: { viewModel.onSelectModelProfile?(profile) },
             onDownload: { artifact in
-              if viewModel.downloadSource.mirror == .customTeam {
+              if selectedMirror == .customTeam {
                 let trimmed = customMirrorInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed != viewModel.downloadSource.customBaseURL {
+                if trimmed != viewModel.downloadSource.customBaseURL || viewModel.downloadSource.mirror != .customTeam {
                   var updated = viewModel.downloadSource
+                  updated.mirror = .customTeam
                   updated.customBaseURL = trimmed
                   if let err = viewModel.onUpdateDownloadSource?(updated) {
                     customMirrorError = err
@@ -162,16 +174,20 @@ struct ModelEnginePageView: View {
       LineaGroupedSurface {
         LineaSettingsRow("下载镜像源", caption: "支持 HTTP Range 断点续传与强制 SHA-256 校验") {
           Picker("", selection: Binding(
-            get: { viewModel.downloadSource.mirror },
+            get: { selectedMirror },
             set: { newMirror in
-              var updated = viewModel.downloadSource
-              updated.mirror = newMirror
+              selectedMirror = newMirror
               customMirrorError = nil
               if newMirror != .customTeam {
+                var updated = viewModel.downloadSource
+                updated.mirror = newMirror
                 _ = viewModel.onUpdateDownloadSource?(updated)
               } else {
-                viewModel.downloadSource = updated
-                if !updated.customBaseURL.isEmpty {
+                let trimmed = customMirrorInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                  var updated = viewModel.downloadSource
+                  updated.mirror = .customTeam
+                  updated.customBaseURL = trimmed
                   customMirrorError = viewModel.onUpdateDownloadSource?(updated)
                 }
               }
@@ -185,7 +201,7 @@ struct ModelEnginePageView: View {
           .fixedSize()
         }
 
-        if viewModel.downloadSource.mirror == .customTeam {
+        if selectedMirror == .customTeam {
           HairlineDivider().padding(.leading, 16)
           SettingKeyValueRow("镜像地址", caption: "目录 URL 或 {repo}/{filename}") {
             VStack(alignment: .leading, spacing: 6) {
@@ -396,9 +412,9 @@ struct ModelEnginePageView: View {
 
   private var asrSummaryTrailing: String {
     if let active = viewModel.installedModels[viewModel.selectedModelProfile] {
-      return "当前：\(active.profile.displayName) (\(active.artifact.variantLabel))"
+      return "\(viewModel.hardwareRecommendation.chipLabel) \(viewModel.hardwareRecommendation.memoryGB) GB · 当前：\(active.profile.shortLabel) (\(active.artifact.variantLabel))"
     }
-    return "尚未安装"
+    return viewModel.hardwareRecommendation.summaryText
   }
 
   private var llmSummaryTrailing: String? {
@@ -480,6 +496,7 @@ private struct ASRModelTile: View {
   let profile: QwenModelProfile
   let installed: InstalledQwenModel?
   let isActive: Bool
+  let isRecommended: Bool
   let activeDownload: ModelDownloadProgress?
   let anyDownloadRunning: Bool
   let canModify: Bool
@@ -504,6 +521,16 @@ private struct ASRModelTile: View {
           .font(.system(size: 13.5, weight: .semibold))
           .foregroundColor(theme.text)
           .lineLimit(1)
+
+        if isRecommended && !isActive {
+          Text("推荐本机")
+            .font(.system(size: 10, weight: .medium))
+            .foregroundColor(theme.muted)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(theme.subtleSurface, in: Capsule())
+            .overlay(Capsule().stroke(theme.borderStrong, lineWidth: 1))
+        }
 
         Spacer(minLength: 4)
 
@@ -1288,6 +1315,22 @@ struct SettingsPageView: View {
                   Text(policy.title).tag(policy)
                 }
               }
+              .labelsHidden()
+              .fixedSize()
+            }
+
+            HairlineDivider().padding(.leading, 16)
+
+            LineaSettingsRow("标点风格", caption: viewModel.punctuationStyle.caption) {
+              Picker("", selection: Binding(
+                get: { viewModel.punctuationStyle },
+                set: { viewModel.onSelectPunctuationStyle?($0) }
+              )) {
+                ForEach(PunctuationStyle.allCases, id: \.self) { style in
+                  Text(style.shortTitle).tag(style)
+                }
+              }
+              .pickerStyle(.segmented)
               .labelsHidden()
               .fixedSize()
             }

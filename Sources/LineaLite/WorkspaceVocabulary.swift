@@ -63,10 +63,41 @@ private let personalVocabularyWriteLock = NSLock()
 
 enum PersonalVocabularyError: LocalizedError {
   case invalidCorrection
+  case corruptedStore(String)
 
   var errorDescription: String? {
-    "Enter a mistaken term and a different correction, each 2-128 characters without sentence punctuation or line breaks."
+    switch self {
+    case .invalidCorrection:
+      "Enter a mistaken term and a different correction, each 2-128 characters without sentence punctuation or line breaks."
+    case .corruptedStore(let backupName):
+      "个人词库文件格式异常，已停止覆盖写入并备份到 \(backupName)，请检查后重试。"
+    }
   }
+}
+
+private func backupCorruptedPersonalVocabularyLocked(at url: URL) -> String {
+  let backupName = "\(url.deletingPathExtension().lastPathComponent)-corrupt-\(UUID().uuidString.prefix(8)).json"
+  let backupURL = url.deletingLastPathComponent().appendingPathComponent(backupName)
+  if FileManager.default.fileExists(atPath: url.path) {
+    try? FileManager.default.copyItem(at: url, to: backupURL)
+    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backupURL.path)
+  }
+  return backupName
+}
+
+private func writePersonalVocabularyEntriesLocked(
+  _ merged: [WorkspaceVocabularyEntry],
+  to url: URL
+) throws -> [WorkspaceVocabularyEntry] {
+  let encoder = JSONEncoder()
+  encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+  let data = try encoder.encode(WorkspaceVocabularyFile(terms: merged))
+  try FileManager.default.createDirectory(
+    at: url.deletingLastPathComponent(), withIntermediateDirectories: true
+  )
+  try data.write(to: url, options: .atomic)
+  try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+  return merged
 }
 
 func loadPersonalVocabulary(
@@ -103,15 +134,7 @@ func savePersonalVocabularyEntries(
 
   personalVocabularyWriteLock.lock()
   defer { personalVocabularyWriteLock.unlock() }
-  let encoder = JSONEncoder()
-  encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-  let data = try encoder.encode(WorkspaceVocabularyFile(terms: merged))
-  try FileManager.default.createDirectory(
-    at: url.deletingLastPathComponent(), withIntermediateDirectories: true
-  )
-  try data.write(to: url, options: .atomic)
-  try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-  return merged
+  return try writePersonalVocabularyEntriesLocked(merged, to: url)
 }
 
 @discardableResult
@@ -122,6 +145,7 @@ func upsertPersonalVocabularyEntry(
   replacingPreviousCanonical: String? = nil,
   to url: URL = defaultPersonalVocabularyURL
 ) throws -> [WorkspaceVocabularyEntry] {
+  guard url.isFileURL else { throw CocoaError(.fileWriteUnsupportedScheme) }
   let trimmedCanonical = canonical.trimmingCharacters(in: .whitespacesAndNewlines)
   guard validPersonalVocabularyTerm(trimmedCanonical) else {
     throw PersonalVocabularyError.invalidCorrection
@@ -137,7 +161,15 @@ func upsertPersonalVocabularyEntry(
     throw PersonalVocabularyError.invalidCorrection
   }
 
-  let existing = (try? loadPersonalVocabulary(from: url)) ?? []
+  personalVocabularyWriteLock.lock()
+  defer { personalVocabularyWriteLock.unlock() }
+  let existing: [WorkspaceVocabularyEntry]
+  do {
+    existing = try loadPersonalVocabulary(from: url)
+  } catch {
+    let backupName = backupCorruptedPersonalVocabularyLocked(at: url)
+    throw PersonalVocabularyError.corruptedStore(backupName)
+  }
   let previousKey = replacingPreviousCanonical?.trimmingCharacters(in: .whitespacesAndNewlines)
   var remaining = existing.filter { entry in
     if let previousKey, !previousKey.isEmpty,
@@ -152,7 +184,7 @@ func upsertPersonalVocabularyEntry(
     phonetics: cleanedPhonetics
   )
   remaining.insert(entry, at: 0)
-  return try savePersonalVocabularyEntries(remaining, to: url)
+  return try writePersonalVocabularyEntriesLocked(mergedVocabularyEntries(remaining), to: url)
 }
 
 @discardableResult
@@ -160,10 +192,19 @@ func deletePersonalVocabularyEntry(
   canonical: String,
   from url: URL = defaultPersonalVocabularyURL
 ) throws -> [WorkspaceVocabularyEntry] {
+  guard url.isFileURL else { throw CocoaError(.fileWriteUnsupportedScheme) }
   let target = canonical.trimmingCharacters(in: .whitespacesAndNewlines)
-  let existing = (try? loadPersonalVocabulary(from: url)) ?? []
+  personalVocabularyWriteLock.lock()
+  defer { personalVocabularyWriteLock.unlock() }
+  let existing: [WorkspaceVocabularyEntry]
+  do {
+    existing = try loadPersonalVocabulary(from: url)
+  } catch {
+    let backupName = backupCorruptedPersonalVocabularyLocked(at: url)
+    throw PersonalVocabularyError.corruptedStore(backupName)
+  }
   let remaining = existing.filter { $0.canonical.caseInsensitiveCompare(target) != .orderedSame }
-  return try savePersonalVocabularyEntries(remaining, to: url)
+  return try writePersonalVocabularyEntriesLocked(mergedVocabularyEntries(remaining), to: url)
 }
 
 @discardableResult

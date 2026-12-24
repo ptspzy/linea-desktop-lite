@@ -31,10 +31,42 @@ private let quickPhrasesLock = NSLock()
 
 enum QuickPhraseError: LocalizedError, Equatable {
   case invalidPhrase
+  case corruptedStore(String)
 
   var errorDescription: String? {
-    "请填写触发口令（2-64 字，不含换行）和对应的常用语展开内容。"
+    switch self {
+    case .invalidPhrase:
+      "请填写触发口令（2-64 字，不含换行）和对应的常用语展开内容。"
+    case .corruptedStore(let backupName):
+      "常用语文件格式异常，已停止覆盖写入并备份到 \(backupName)，请检查后重试。"
+    }
   }
+}
+
+private func backupCorruptedQuickPhrasesLocked(at url: URL) -> String {
+  let backupName = "\(url.deletingPathExtension().lastPathComponent)-corrupt-\(UUID().uuidString.prefix(8)).json"
+  let backupURL = url.deletingLastPathComponent().appendingPathComponent(backupName)
+  if FileManager.default.fileExists(atPath: url.path) {
+    try? FileManager.default.copyItem(at: url, to: backupURL)
+    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backupURL.path)
+  }
+  return backupName
+}
+
+private func writeQuickPhrasesLocked(
+  _ phrases: [QuickPhrase],
+  to url: URL
+) throws -> [QuickPhrase] {
+  let encoder = JSONEncoder()
+  encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+  let data = try encoder.encode(QuickPhraseFile(phrases: phrases))
+  try FileManager.default.createDirectory(
+    at: url.deletingLastPathComponent(),
+    withIntermediateDirectories: true
+  )
+  try data.write(to: url, options: .atomic)
+  try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+  return phrases
 }
 
 private let phraseTrimCharset = CharacterSet.whitespacesAndNewlines
@@ -63,16 +95,7 @@ func saveQuickPhrases(
   guard url.isFileURL else { throw CocoaError(.fileWriteUnsupportedScheme) }
   quickPhrasesLock.lock()
   defer { quickPhrasesLock.unlock() }
-  let encoder = JSONEncoder()
-  encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-  let data = try encoder.encode(QuickPhraseFile(phrases: phrases))
-  try FileManager.default.createDirectory(
-    at: url.deletingLastPathComponent(),
-    withIntermediateDirectories: true
-  )
-  try data.write(to: url, options: .atomic)
-  try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-  return phrases
+  return try writeQuickPhrasesLocked(phrases, to: url)
 }
 
 @discardableResult
@@ -83,14 +106,25 @@ func upsertQuickPhrase(
   enabled: Bool = true,
   to url: URL = defaultQuickPhrasesURL
 ) throws -> [QuickPhrase] {
+  guard url.isFileURL else { throw CocoaError(.fileWriteUnsupportedScheme) }
   let trimmedTrigger = trigger.trimmingCharacters(in: .whitespacesAndNewlines)
   let trimmedExpansion = expansion.trimmingCharacters(in: .whitespacesAndNewlines)
+  let normalizedKey = normalizedQuickPhraseKey(trimmedTrigger)
   guard (2...64).contains(trimmedTrigger.count),
+        normalizedKey.count >= 2,
         !trimmedTrigger.contains("\n"), !trimmedTrigger.contains("\r"),
         !trimmedExpansion.isEmpty, trimmedExpansion.count <= 4_000 else {
     throw QuickPhraseError.invalidPhrase
   }
-  var existing = (try? loadQuickPhrases(from: url)) ?? []
+  quickPhrasesLock.lock()
+  defer { quickPhrasesLock.unlock() }
+  var existing: [QuickPhrase]
+  do {
+    existing = try loadQuickPhrases(from: url)
+  } catch {
+    let backupName = backupCorruptedQuickPhrasesLocked(at: url)
+    throw QuickPhraseError.corruptedStore(backupName)
+  }
   let targetID = id ?? UUID().uuidString
   let updated = QuickPhrase(
     id: targetID,
@@ -100,12 +134,12 @@ func upsertQuickPhrase(
   )
   if let index = existing.firstIndex(where: { $0.id == targetID }) {
     existing[index] = updated
+    existing.removeAll { $0.id != targetID && normalizedQuickPhraseKey($0.trigger) == normalizedKey }
   } else {
-    let key = normalizedQuickPhraseKey(trimmedTrigger)
-    existing.removeAll { normalizedQuickPhraseKey($0.trigger) == key }
+    existing.removeAll { normalizedQuickPhraseKey($0.trigger) == normalizedKey }
     existing.insert(updated, at: 0)
   }
-  return try saveQuickPhrases(existing, to: url)
+  return try writeQuickPhrasesLocked(existing, to: url)
 }
 
 @discardableResult
@@ -113,9 +147,18 @@ func deleteQuickPhrase(
   id: String,
   from url: URL = defaultQuickPhrasesURL
 ) throws -> [QuickPhrase] {
-  var existing = (try? loadQuickPhrases(from: url)) ?? []
+  guard url.isFileURL else { throw CocoaError(.fileWriteUnsupportedScheme) }
+  quickPhrasesLock.lock()
+  defer { quickPhrasesLock.unlock() }
+  var existing: [QuickPhrase]
+  do {
+    existing = try loadQuickPhrases(from: url)
+  } catch {
+    let backupName = backupCorruptedQuickPhrasesLocked(at: url)
+    throw QuickPhraseError.corruptedStore(backupName)
+  }
   existing.removeAll { $0.id == id }
-  return try saveQuickPhrases(existing, to: url)
+  return try writeQuickPhrasesLocked(existing, to: url)
 }
 
 func applyQuickPhrase(to transcript: String, phrases: [QuickPhrase]) -> String? {
@@ -270,8 +313,10 @@ struct SystemPromptOverrides: Codable, Equatable, Sendable {
     guard let custom = customPrompt(for: kind) else {
       return kind.builtInDefault
     }
-    // Always preserve the JSON output contract so the structured response parser stays reliable.
-    if custom.contains("\"result\"") || custom.contains("{\"result\"") {
+    // Always preserve the JSON output contract (both "json" keyword required by OpenAI/DeepSeek/Groq
+    // response_format=json_object and the `"result"` key expected by our parser).
+    let mentionsJSON = custom.range(of: "json", options: .caseInsensitive) != nil
+    if mentionsJSON && custom.contains("\"result\"") {
       return custom
     }
     return custom + "\n\nReturn ONLY valid JSON: {\"result\": \"...\"}"

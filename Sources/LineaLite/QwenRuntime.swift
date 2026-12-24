@@ -1,5 +1,62 @@
-import Foundation
+import CryptoKit
 import Darwin
+import Foundation
+import Security
+
+struct HardwareASRRecommendation: Equatable, Sendable {
+  let profile: QwenModelProfile
+  let chipLabel: String
+  let memoryGB: Int
+  let reason: String
+
+  var summaryText: String {
+    "\(chipLabel) · \(memoryGB) GB · 推荐 \(profile.displayName)"
+  }
+}
+
+func recommendedASRProfile(
+  physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
+  isAppleSilicon: Bool = {
+    #if arch(arm64)
+    return true
+    #else
+    return false
+    #endif
+  }()
+) -> HardwareASRRecommendation {
+  let memoryGB = max(1, Int((Double(physicalMemoryBytes) / 1_073_741_824.0).rounded()))
+  let chipLabel = isAppleSilicon ? "Apple Silicon" : "Intel Mac"
+  if isAppleSilicon {
+    if memoryGB >= 24 {
+      return HardwareASRRecommendation(
+        profile: .qwen1_7B,
+        chipLabel: chipLabel,
+        memoryGB: memoryGB,
+        reason: "大内存 Apple Silicon 推荐 1.7B 旗舰精度，复杂长句与中英混说最稳"
+      )
+    }
+    if memoryGB >= 8 {
+      return HardwareASRRecommendation(
+        profile: .qwen0_6B,
+        chipLabel: chipLabel,
+        memoryGB: memoryGB,
+        reason: "均衡推荐 0.6B，响应约 130 ms 且兼顾中文研发词库准确率"
+      )
+    }
+    return HardwareASRRecommendation(
+      profile: .senseVoiceSmall,
+      chipLabel: chipLabel,
+      memoryGB: memoryGB,
+      reason: "内存较紧凑，推荐超轻量 SenseVoice-Small"
+    )
+  }
+  return HardwareASRRecommendation(
+    profile: .senseVoiceSmall,
+    chipLabel: chipLabel,
+    memoryGB: memoryGB,
+    reason: "Intel Mac 推荐轻量 SenseVoice-Small，毫秒级响应且低发热"
+  )
+}
 
 enum QwenModelProfile: String, CaseIterable, Equatable, Hashable, Sendable {
   case senseVoiceSmall = "sensevoice-small"
@@ -464,8 +521,8 @@ func qwenServerArguments(
 func stripEchoedHotwords(from value: String, hotwords: [String]) -> String {
   var result = value
   // Strip Whisper initial prompt echoes on quiet audio ("以下是普通话的句子。常用词：...").
-  if result.contains("以下是普通话的句子") {
-    let whisperPrefix = #"(?:^|\s*)以下是普通话的句子[。.]?\s*(?:常用词\s*[:：]\s*[^\n。！？!?]*)?[。.]?\s*"#
+  if result.contains("以下是普通话的句子") || result.contains("以下是普通話的句子") {
+    let whisperPrefix = #"(?:^|\s*)以下是普通[话話]的句子[。.,，]?\s*(?:常用[词詞]\s*[:：]\s*[^\n。！？!?]*)?[。.]?\s*"#
     result = removePromptEchoMatches(in: result, pattern: whisperPrefix)
   }
 
@@ -520,7 +577,11 @@ func stripEchoedHotwords(from value: String, hotwords: [String]) -> String {
   }
   // Also strip CrispASR's verbatim hotword wrapper even when followed by fewer than 3 terms or nothing.
   if result.range(of: prefixLiteral, options: .caseInsensitive) != nil {
-    let anyListed = escapedTerms.joined(separator: "|")
+    // Sort by descending length so "develop" matches before "dev" (prevents leaking "elop").
+    let longestFirstTerms = promptTerms
+      .sorted { $0.count > $1.count }
+      .map { NSRegularExpression.escapedPattern(for: $0) }
+    let anyListed = longestFirstTerms.joined(separator: "|")
     let wrappedPattern = #"(?:^|[\s。！？!?.；;])"# + prefixPattern
       + #"(?:"# + anyListed + #"(?:\s*[,，、]\s*(?:"# + anyListed + #"))*)?\s*[.。!?！？,，;；]*"#
     result = removePromptEchoMatches(in: result, pattern: wrappedPattern)
@@ -658,6 +719,16 @@ func stopQwen() {
   qwenServer.stop()
 }
 
+/// Immediately cancels in-flight HTTP requests and terminates the tracked child server without blocking on `queue.sync`.
+func beginQwenShutdown() {
+  qwenServer.beginShutdown()
+}
+
+/// Reaps any orphaned `qwen-asr` child process left behind by a prior crash or `SIGKILL`.
+func reapOrphanedQwenServer() {
+  qwenServer.reapOrphanedServerFromPIDFile()
+}
+
 @discardableResult
 func removeInstalledQwenModel(
   for profile: QwenModelProfile,
@@ -736,14 +807,16 @@ func installedQwenModelURL(
 
 @discardableResult
 func installQwenModel(
-  from sourceURL: URL,
+  from rawSourceURL: URL,
   expectedProfile: QwenModelProfile? = nil,
   modelsRoot: URL = defaultQwenModelsRootURL,
   catalog: [QwenModelArtifact] = qwenModelCatalog,
+  removeSource: Bool = true,
   progress: ((QwenModelImportProgress) -> Void)? = nil
 ) throws -> InstalledQwenModel {
   let fileManager = FileManager.default
-  let sourceURL = sourceURL.resolvingSymlinksInPath().standardizedFileURL
+  let rawIsSymlink = (try? rawSourceURL.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+  let sourceURL = rawSourceURL.resolvingSymlinksInPath().standardizedFileURL
   guard let values = try? sourceURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
         values.isRegularFile == true,
         let fileSize = values.fileSize else {
@@ -792,8 +865,9 @@ func installQwenModel(
       try? fileManager.removeItem(at: sibling)
     }
   }
-  if sourceURL != destinationURL {
-    try? fileManager.removeItem(at: sourceURL)
+  // Never delete symlink targets or user-selected files when caller requests non-destructive copy import.
+  if removeSource, !rawIsSymlink, sourceURL != destinationURL {
+    try? fileManager.removeItem(at: rawSourceURL)
   }
   progress?(.complete)
   return InstalledQwenModel(
@@ -913,16 +987,18 @@ func transcribeWithQwen(
 ) throws -> String {
   try Task.checkCancellation()
   let configuration = try qwenRuntimeAndModel(profile: profile, override: runtime)
-  let hasHotwords = !qwenPromptContext(hotwords).isEmpty
+  let supportsHotwords = configuration.backend != "sensevoice"
+  let hasHotwords = supportsHotwords && !qwenPromptContext(hotwords).isEmpty
   var retryWithoutHotwords = false
   return try transcribeRecognitionSegments(audioURL: audioURL, diagnostics: diagnostics) { url, attempt in
     if attempt == 0 {
       retryWithoutHotwords = false
       do {
         let raw = try qwenServer.transcribe(
-          audioURL: url, configuration: configuration, hotwords: hotwords, language: language, diagnostics: diagnostics
+          audioURL: url, configuration: configuration, hotwords: supportsHotwords ? hotwords : [],
+          language: language, diagnostics: diagnostics
         )
-        let stripped = stripEchoedHotwords(from: raw, hotwords: hotwords)
+        let stripped = supportsHotwords ? stripEchoedHotwords(from: raw, hotwords: hotwords) : raw
         if hasHotwords {
           let cleaned = cleanedQwenOutput(stripped)
           if cleaned.isEmpty || hasPathologicalRepetition(cleaned) {
@@ -940,20 +1016,21 @@ func transcribeWithQwen(
     }
     if retryWithoutHotwords {
       // Recover hotword-induced echo/instability on the already-warm server without killing it.
-      return try qwenServer.transcribe(
+      let raw = try qwenServer.transcribe(
         audioURL: url, configuration: configuration, hotwords: [], language: language, diagnostics: diagnostics
       )
+      return stripEchoedHotwords(from: raw, hotwords: [])
     }
-    // One independent CLI attempt also recovers empty/unstable responses from a live server.
+    // One independent CLI attempt also recovers unstable responses from a live server.
     qwenServer.stop()
     let command = configuration.command(
       arguments: qwenCommandArguments(
-        modelURL: configuration.modelURL, audioURL: url, hotwords: hotwords,
+        modelURL: configuration.modelURL, audioURL: url, hotwords: supportsHotwords ? hotwords : [],
         language: language, backend: configuration.backend
       )
     )
     let raw = try processOutput(executableURL: command.executableURL, arguments: command.arguments, timeout: 180)
-    return stripEchoedHotwords(from: raw, hotwords: hotwords)
+    return supportsHotwords ? stripEchoedHotwords(from: raw, hotwords: hotwords) : raw
   }
 }
 
@@ -980,7 +1057,8 @@ func transcribePCMChunkWithQwen(
     return nil
   }
   let configuration = try qwenRuntimeAndModel(profile: profile, override: runtime)
-  let hasHotwords = !qwenPromptContext(hotwords).isEmpty
+  let supportsHotwords = configuration.backend != "sensevoice"
+  let hasHotwords = supportsHotwords && !qwenPromptContext(hotwords).isEmpty
   let maxTokens = qwenWAVDurationSeconds(wavData).map { recommendedQwenMaxNewTokens(audioDuration: $0, isChunk: true) }
 
   func retryChunkWithoutHotwords() throws -> String? {
@@ -990,7 +1068,7 @@ func transcribePCMChunkWithQwen(
         wavData: wavData, configuration: configuration, hotwords: [], language: language,
         maxNewTokens: maxTokens, diagnostics: diagnostics
       )
-      let cleaned = cleanedQwenOutput(raw)
+      let cleaned = cleanedQwenOutput(stripEchoedHotwords(from: raw, hotwords: []))
       guard !cleaned.isEmpty else { return nil }
       guard !hasPathologicalRepetition(cleaned) else { throw QwenRuntimeError.unstableTranscript }
       return cleaned
@@ -1002,8 +1080,8 @@ func transcribePCMChunkWithQwen(
   let raw: String
   do {
     raw = try qwenServer.transcribe(
-      wavData: wavData, configuration: configuration, hotwords: hotwords, language: language,
-      maxNewTokens: maxTokens, diagnostics: diagnostics
+      wavData: wavData, configuration: configuration, hotwords: supportsHotwords ? hotwords : [],
+      language: language, maxNewTokens: maxTokens, diagnostics: diagnostics
     )
   } catch QwenRuntimeError.emptyTranscript where hasHotwords {
     return try retryChunkWithoutHotwords()
@@ -1012,7 +1090,7 @@ func transcribePCMChunkWithQwen(
   } catch QwenRuntimeError.unstableTranscript where hasHotwords {
     return try retryChunkWithoutHotwords()
   }
-  let stripped = cleanedQwenOutput(stripEchoedHotwords(from: raw, hotwords: hotwords))
+  let stripped = cleanedQwenOutput(supportsHotwords ? stripEchoedHotwords(from: raw, hotwords: hotwords) : raw)
   if stripped.isEmpty {
     if hasHotwords { return try retryChunkWithoutHotwords() }
     return nil
@@ -1039,7 +1117,8 @@ func transcribePCMWithQwen(
   try Task.checkCancellation()
   let started = ProcessInfo.processInfo.systemUptime
   let configuration = try qwenRuntimeAndModel(profile: profile, override: runtime)
-  let hasHotwords = !qwenPromptContext(hotwords).isEmpty
+  let supportsHotwords = configuration.backend != "sensevoice"
+  let hasHotwords = supportsHotwords && !qwenPromptContext(hotwords).isEmpty
   let processedSamples = nearFieldSoftGate
     ? applyNearFieldSoftGate(samples: samples[...], sampleRate: sampleRate)
     : samples
@@ -1061,9 +1140,11 @@ func transcribePCMWithQwen(
         if attempt == 0 {
           do {
             let raw = try qwenServer.transcribe(
-              wavData: wavData, configuration: configuration, hotwords: hotwords, language: language, diagnostics: diagnostics
+              wavData: wavData, configuration: configuration, hotwords: supportsHotwords ? hotwords : [],
+              language: language, diagnostics: diagnostics
             )
-            text = try validatedQwenOutput(stripEchoedHotwords(from: raw, hotwords: hotwords))
+            let stripped = supportsHotwords ? stripEchoedHotwords(from: raw, hotwords: hotwords) : raw
+            text = try validatedQwenOutput(stripped)
           } catch QwenRuntimeError.emptyTranscript where hasHotwords {
             retryWithoutHotwords = true
             throw QwenRuntimeError.emptyTranscript
@@ -1075,7 +1156,7 @@ func transcribePCMWithQwen(
           let raw = try qwenServer.transcribe(
             wavData: wavData, configuration: configuration, hotwords: [], language: language, diagnostics: diagnostics
           )
-          text = try validatedQwenOutput(raw)
+          text = try validatedQwenOutput(stripEchoedHotwords(from: raw, hotwords: []))
         } else {
           qwenServer.stop()
           let tempURL = FileManager.default.temporaryDirectory
@@ -1085,12 +1166,12 @@ func transcribePCMWithQwen(
           try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tempURL.path)
           let command = configuration.command(
             arguments: qwenCommandArguments(
-              modelURL: configuration.modelURL, audioURL: tempURL, hotwords: hotwords,
+              modelURL: configuration.modelURL, audioURL: tempURL, hotwords: supportsHotwords ? hotwords : [],
               language: language, backend: configuration.backend
             )
           )
           let raw = try processOutput(executableURL: command.executableURL, arguments: command.arguments, timeout: 180)
-          text = try validatedQwenOutput(stripEchoedHotwords(from: raw, hotwords: hotwords))
+          text = try validatedQwenOutput(supportsHotwords ? stripEchoedHotwords(from: raw, hotwords: hotwords) : raw)
         }
         try Task.checkCancellation()
         parts.append(text)
@@ -1246,11 +1327,33 @@ private func residentMemoryBytes(pid: Int32) -> UInt64? {
   return info.pti_resident_size
 }
 
-// Mutable process state is confined to queue.
+private func generateLoopbackBearerToken() -> String {
+  var bytes = [UInt8](repeating: 0, count: 32)
+  let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+  if status == errSecSuccess {
+    return bytes.map { String(format: "%02x", $0) }.joined()
+  }
+  return UUID().uuidString.replacingOccurrences(of: "-", with: "")
+    + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+}
+
+private let qwenServerPIDFileURL: URL = FileManager.default
+  .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+  .appendingPathComponent("Linea Lite/qwen-asr.pid")
+
+// Mutable process state is confined to queue; lightweight status mirrors live under stateLock
+// so @MainActor UI checks and app shutdown never block behind in-flight ASR inference.
 private final class QwenServer: @unchecked Sendable {
-  private let queue = DispatchQueue(label: "io.github.linea.qwen-server")
+  private let queue = DispatchQueue(label: "com.linea.lite.qwen-server")
+  private let stateLock = NSLock()
+  private var cachedRunning = false
+  private var shuttingDown = false
+  private var trackedPID: Int32 = 0
+  private var activeHTTPTasks: [UUID: URLSessionTask] = [:]
+
   private let fallbackPort = 30_000 + Int(getpid() % 10_000)
   private var port = 30_000 + Int(getpid() % 10_000)
+  private var authToken = ""
   private let session: URLSession = {
     let config = URLSessionConfiguration.ephemeral
     config.connectionProxyDictionary = [:]
@@ -1277,8 +1380,76 @@ private final class QwenServer: @unchecked Sendable {
     session.invalidateAndCancel()
   }
 
+  /// Non-blocking O(1) liveness check safe to call on `@MainActor`.
   var isRunning: Bool {
-    queue.sync { process?.isRunning == true }
+    stateLock.withLock {
+      guard cachedRunning, trackedPID > 0 else { return false }
+      return kill(trackedPID, 0) == 0
+    }
+  }
+
+  /// Non-blocking emergency shutdown used by `applicationWillTerminate`: immediately cancels
+  /// in-flight HTTP waits and terminates the tracked child server without blocking on `queue.sync`.
+  func beginShutdown() {
+    let (pid, tasks): (Int32, [URLSessionTask]) = stateLock.withLock {
+      shuttingDown = true
+      cachedRunning = false
+      let p = trackedPID
+      trackedPID = 0
+      let t = Array(activeHTTPTasks.values)
+      activeHTTPTasks.removeAll()
+      return (p, t)
+    }
+    for task in tasks {
+      task.cancel()
+    }
+    if pid > 0 {
+      _ = kill(pid, SIGTERM)
+      for _ in 0..<4 where kill(pid, 0) == 0 {
+        Thread.sleep(forTimeInterval: 0.03)
+      }
+      if kill(pid, 0) == 0 {
+        _ = kill(pid, SIGKILL)
+      }
+    }
+    try? FileManager.default.removeItem(at: qwenServerPIDFileURL)
+  }
+
+  /// Reaps an orphaned `qwen-asr` process left behind if a previous Linea Lite process crashed or was `SIGKILL`ed.
+  func reapOrphanedServerFromPIDFile() {
+    guard let content = try? String(contentsOf: qwenServerPIDFileURL, encoding: .utf8) else { return }
+    let lines = content.split(whereSeparator: \.isNewline).map(String.init)
+    guard let first = lines.first, let pid = Int32(first), pid > 1, pid != getpid() else {
+      try? FileManager.default.removeItem(at: qwenServerPIDFileURL)
+      return
+    }
+    if kill(pid, 0) == 0 {
+      var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+      let pathLen = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
+      let procPath: String = pathLen > 0 ? String(cString: pathBuf) : ""
+      if procPath.hasSuffix("/qwen-asr") {
+        _ = kill(pid, SIGTERM)
+        for _ in 0..<4 where kill(pid, 0) == 0 {
+          Thread.sleep(forTimeInterval: 0.03)
+        }
+        if kill(pid, 0) == 0 {
+          _ = kill(pid, SIGKILL)
+        }
+      }
+    }
+    try? FileManager.default.removeItem(at: qwenServerPIDFileURL)
+  }
+
+  private func writePIDFileLocked(pid: Int32, executablePath: String) {
+    let dir = qwenServerPIDFileURL.deletingLastPathComponent()
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let payload = "\(pid)\n\(executablePath)\n"
+    try? payload.write(to: qwenServerPIDFileURL, atomically: true, encoding: .utf8)
+    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: qwenServerPIDFileURL.path)
+  }
+
+  private func removePIDFileLocked() {
+    try? FileManager.default.removeItem(at: qwenServerPIDFileURL)
   }
 
   func setIdlePolicy(_ policy: QwenIdlePolicy) {
@@ -1291,6 +1462,7 @@ private final class QwenServer: @unchecked Sendable {
   func prepare(configuration: QwenRuntimeConfiguration) throws -> QwenRuntimeDiagnostic {
     try queue.sync {
       try Task.checkCancellation()
+      guard !stateLock.withLock({ shuttingDown }) else { throw CancellationError() }
       defer {
         if process != nil { scheduleStopLocked() }
       }
@@ -1340,6 +1512,7 @@ private final class QwenServer: @unchecked Sendable {
 
     return try queue.sync {
       try Task.checkCancellation()
+      guard !stateLock.withLock({ shuttingDown }) else { throw CancellationError() }
       defer {
         // Keep an already-healthy warm server alive on request cancellation so the next dictation stays fast.
         if process != nil { scheduleStopLocked() }
@@ -1384,6 +1557,14 @@ private final class QwenServer: @unchecked Sendable {
         default:
           throw runtimeError
         }
+      } catch let urlError as URLError where urlError.code == .timedOut {
+        // URLRequest timeout on a deadlocked Metal decode must hard-restart the child server.
+        try Task.checkCancellation()
+        stopLocked()
+        ready = try startIfNeeded(configuration: configuration, forceHealthCheck: true)
+        let transcript = try executeOnce(closeConnection: false)
+        recordServerMemoryHealthLocked()
+        return transcript
       } catch {
         // Transport / socket drop (e.g. cpp-httplib 5s keep-alive expiry or child crash): recover once transparently.
         try Task.checkCancellation()
@@ -1410,6 +1591,7 @@ private final class QwenServer: @unchecked Sendable {
     forceHealthCheck: Bool
   ) throws -> QwenRuntimeDiagnostic {
     try Task.checkCancellation()
+    guard !stateLock.withLock({ shuttingDown }) else { throw CancellationError() }
     let started = ProcessInfo.processInfo.systemUptime
     if let process, process.isRunning, self.configuration == configuration {
       if !forceHealthCheck || serverReady(expectedBackend: configuration.backend) {
@@ -1421,7 +1603,9 @@ private final class QwenServer: @unchecked Sendable {
     stopLocked()
 
     let chosenPort = pickFreeLoopbackPort(fallback: fallbackPort)
+    let token = generateLoopbackBearerToken()
     self.port = chosenPort
+    self.authToken = token
     let process = Process()
     let command = configuration.command(
       arguments: qwenServerArguments(
@@ -1433,24 +1617,34 @@ private final class QwenServer: @unchecked Sendable {
     var env = ProcessInfo.processInfo.environment
     let residencyKeepAlive = max(300, Int(idlePolicy.timeout ?? 1_800))
     env["GGML_METAL_RESIDENCY_KEEP_ALIVE_S"] = String(residencyKeepAlive)
+    // Require per-launch bearer auth on all loopback endpoints (/inference, /load, /v1/models) to block localhost CSRF.
+    env["CRISPASR_API_KEYS"] = token
     process.environment = env
     process.standardInput = FileHandle.nullDevice
     process.standardOutput = FileHandle.nullDevice
     process.standardError = FileHandle.nullDevice
     try Task.checkCancellation()
+    guard !stateLock.withLock({ shuttingDown }) else { throw CancellationError() }
     try process.run()
+    let pid = process.processIdentifier
     self.process = process
     self.configuration = configuration
     self.serverWarmedUp = false
     self.baselineRSSBytes = nil
     self.overCeilingHits = 0
     self.pendingMemoryRecycle = false
+    stateLock.withLock {
+      trackedPID = pid
+      cachedRunning = true
+    }
+    writePIDFileLocked(pid: pid, executablePath: command.executableURL.path)
     var becameReady = false
     defer { if !becameReady { stopLocked() } }
 
     let deadline = ProcessInfo.processInfo.systemUptime + 60
     while ProcessInfo.processInfo.systemUptime < deadline {
       try Task.checkCancellation()
+      guard !stateLock.withLock({ shuttingDown }) else { throw CancellationError() }
       if process.isRunning, serverReady(expectedBackend: configuration.backend), process.isRunning {
         try Task.checkCancellation()
         becameReady = true
@@ -1514,15 +1708,28 @@ private final class QwenServer: @unchecked Sendable {
   }
 
   private func serverReady(expectedBackend: String) -> Bool {
-    guard let url = URL(string: "http://127.0.0.1:\(port)/health") else { return false }
-    var request = URLRequest(url: url, timeoutInterval: 0.5)
-    request.httpMethod = "GET"
-    guard let (data, status) = try? performLoopbackHTTP(request: request, timeout: 0.6),
+    guard let healthURL = URL(string: "http://127.0.0.1:\(port)/health") else { return false }
+    var healthReq = URLRequest(url: healthURL, timeoutInterval: 0.5)
+    healthReq.httpMethod = "GET"
+    guard let (data, status) = try? performLoopbackHTTP(request: healthReq, timeout: 0.6),
           status == 200,
-          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          json["status"] as? String == "ok",
+          json["backend"] as? String == expectedBackend else {
       return false
     }
-    return json["status"] as? String == "ok" && json["backend"] as? String == expectedBackend
+    // Verify per-launch bearer auth on /v1/models so port collisions with another local server are rejected.
+    guard !authToken.isEmpty, let modelsURL = URL(string: "http://127.0.0.1:\(port)/v1/models") else {
+      return false
+    }
+    var authReq = URLRequest(url: modelsURL, timeoutInterval: 0.5)
+    authReq.httpMethod = "GET"
+    authReq.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+    guard let (_, authStatus) = try? performLoopbackHTTP(request: authReq, timeout: 0.6),
+          authStatus == 200 else {
+      return false
+    }
+    return true
   }
 
   private func postInferenceLocked(
@@ -1549,7 +1756,10 @@ private final class QwenServer: @unchecked Sendable {
     request.httpBody = body
     request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
     request.setValue(closeConnection ? "close" : "keep-alive", forHTTPHeaderField: "Connection")
-    let (data, status) = try performLoopbackHTTP(request: request, timeout: timeout + 2)
+    if !authToken.isEmpty {
+      request.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+    }
+    let (data, status) = try performLoopbackHTTP(request: request, timeout: timeout)
     guard (200..<300).contains(status) else {
       let details = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
       throw QwenRuntimeError.processFailed("ASR HTTP (\(backend))", Int32(status), String(details.prefix(500)))
@@ -1561,17 +1771,34 @@ private final class QwenServer: @unchecked Sendable {
     try Task.checkCancellation()
     let semaphore = DispatchSemaphore(value: 0)
     let box = SyncHTTPResponseBox()
-    let task = session.dataTask(with: request) { data, response, error in
+    let taskID = UUID()
+    let task = session.dataTask(with: request) { [weak self] data, response, error in
+      self?.stateLock.withLock {
+        _ = self?.activeHTTPTasks.removeValue(forKey: taskID)
+      }
       box.data = data
       box.statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
       box.error = error
       semaphore.signal()
     }
+    let abortEarly = stateLock.withLock { () -> Bool in
+      if shuttingDown { return true }
+      activeHTTPTasks[taskID] = task
+      return false
+    }
+    if abortEarly {
+      throw CancellationError()
+    }
     task.resume()
+    defer {
+      stateLock.withLock {
+        _ = activeHTTPTasks.removeValue(forKey: taskID)
+      }
+    }
 
     let deadline = DispatchTime.now() + timeout
     while semaphore.wait(timeout: min(deadline, .now() + 0.005)) == .timedOut {
-      if Task.isCancelled {
+      if Task.isCancelled || stateLock.withLock({ shuttingDown }) {
         task.cancel()
         throw CancellationError()
       }
@@ -1594,21 +1821,27 @@ private final class QwenServer: @unchecked Sendable {
     baselineRSSBytes = nil
     overCeilingHits = 0
     pendingMemoryRecycle = false
+    authToken = ""
     let runningProcess = process
     self.process = nil
     configuration = nil
+    stateLock.withLock {
+      cachedRunning = false
+      trackedPID = 0
+    }
     if let runningProcess {
       if runningProcess.isRunning {
         let pid = runningProcess.processIdentifier
         runningProcess.terminate()
-        for _ in 0..<20 where runningProcess.isRunning {
-          Thread.sleep(forTimeInterval: 0.05)
+        for _ in 0..<4 where runningProcess.isRunning {
+          Thread.sleep(forTimeInterval: 0.04)
         }
         if runningProcess.isRunning { kill(pid, SIGKILL) }
       }
       runningProcess.waitUntilExit()
       session.reset {}
     }
+    removePIDFileLocked()
   }
 
   private func scheduleStopLocked() {
@@ -1743,14 +1976,13 @@ func qwenModelLocations(
 }
 
 private func computeFileSHA256(at url: URL) -> String? {
-  guard let output = try? processOutput(
-    executableURL: URL(fileURLWithPath: "/usr/bin/shasum"),
-    arguments: ["-a", "256", url.path]
-  ) else { return nil }
-  guard let digest = output.split(whereSeparator: \.isWhitespace).first, digest.count == 64 else {
-    return nil
+  guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+  defer { try? handle.close() }
+  var hasher = SHA256()
+  while let chunk = try? handle.read(upToCount: 4 * 1024 * 1024), !chunk.isEmpty {
+    hasher.update(data: chunk)
   }
-  return String(digest).lowercased()
+  return hasher.finalize().map { String(format: "%02x", $0) }.joined()
 }
 
 func validModel(

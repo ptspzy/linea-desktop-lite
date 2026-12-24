@@ -127,6 +127,8 @@ jobs:
         run: make smoke
 
       - name: Generate SHA-256 checksum and update manifest
+        env:
+          LINEA_UPDATE_SIGNING_KEY_BASE64: ${{ secrets.LINEA_UPDATE_SIGNING_KEY_BASE64 }}
         run: |
           VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)"
           TAG="${GITHUB_REF_NAME}"

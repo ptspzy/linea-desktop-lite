@@ -3,16 +3,83 @@ set -euo pipefail
 
 # Writes JSON to stdout only. Uploading the DMG and manifest is a separate, manual step.
 exec /usr/bin/python3 - "$@" <<'PY'
+import base64
 import hashlib
 import json
+import os
 import pathlib
 import re
+import subprocess
 import sys
+import tempfile
 import urllib.parse
 
 
 def fail(message):
     raise SystemExit(message)
+
+
+def canonical_signing_payload(manifest):
+    return "\n".join([
+        "linea-update-v1",
+        str(manifest["schemaVersion"]),
+        manifest["version"],
+        manifest["minimumSystemVersion"],
+        manifest["downloadURL"],
+        manifest["sha256"].lower(),
+        str(manifest["byteCount"]),
+    ]).encode("utf-8")
+
+
+def sign_ed25519(payload, key_path=None, key_base64=None):
+    # Supports either a PKCS8/PEM Ed25519 private key file (via openssl pkeyutl)
+    # or a raw 32-byte base64 seed wrapped into PKCS8 DER automatically.
+    temp_files = []
+    try:
+        payload_fd, payload_path = tempfile.mkstemp(prefix="linea-manifest-payload-")
+        temp_files.append(payload_path)
+        with os.fdopen(payload_fd, "wb") as handle:
+            handle.write(payload)
+
+        if key_path:
+            effective_key_path = key_path
+            key_form = []
+        else:
+            raw_seed = base64.b64decode(key_base64.strip())
+            if len(raw_seed) != 32:
+                fail("LINEA_UPDATE_SIGNING_KEY_BASE64 must decode to a 32-byte Ed25519 private seed.")
+            # RFC 8410 PKCS#8 DER prefix for a 32-byte Ed25519 private key seed.
+            pkcs8_der = bytes.fromhex("302e020100300506032b657004220420") + raw_seed
+            key_fd, effective_key_path = tempfile.mkstemp(prefix="linea-ed25519-key-")
+            temp_files.append(effective_key_path)
+            os.chmod(effective_key_path, 0o600)
+            with os.fdopen(key_fd, "wb") as handle:
+                handle.write(pkcs8_der)
+            key_form = ["-keyform", "DER"]
+
+        sig_fd, sig_path = tempfile.mkstemp(prefix="linea-manifest-sig-")
+        os.close(sig_fd)
+        temp_files.append(sig_path)
+
+        proc = subprocess.run(
+            ["openssl", "pkeyutl", "-sign", "-inkey", effective_key_path, *key_form,
+             "-rawin", "-in", payload_path, "-out", sig_path],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            fail(f"Ed25519 manifest signing failed: {proc.stderr.strip() or proc.stdout.strip()}")
+        sig_bytes = pathlib.Path(sig_path).read_bytes()
+        if len(sig_bytes) != 64:
+            fail(f"Unexpected Ed25519 signature length: {len(sig_bytes)}")
+        return base64.b64encode(sig_bytes).decode("ascii")
+    finally:
+        for temp in temp_files:
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
 
 
 if len(sys.argv) not in (4, 5):
@@ -71,12 +138,27 @@ with path.open("rb") as source:
     if count != size:
         fail("DMG size changed during hashing; retry with a stable release artifact.")
 
-print(json.dumps({
+manifest = {
     "schemaVersion": 1,
     "version": version,
     "minimumSystemVersion": minimum,
     "downloadURL": download_url,
     "sha256": digest.hexdigest(),
     "byteCount": count,
-}, indent=2))
+}
+
+release_notes = os.environ.get("LINEA_UPDATE_RELEASE_NOTES", "").strip()
+if release_notes:
+    manifest["releaseNotes"] = release_notes
+
+signing_key_file = os.environ.get("LINEA_UPDATE_SIGNING_KEY_FILE", "").strip()
+signing_key_b64 = os.environ.get("LINEA_UPDATE_SIGNING_KEY_BASE64", "").strip()
+if signing_key_file or signing_key_b64:
+    manifest["signature"] = sign_ed25519(
+        canonical_signing_payload(manifest),
+        key_path=signing_key_file or None,
+        key_base64=signing_key_b64 or None,
+    )
+
+print(json.dumps(manifest, indent=2))
 PY

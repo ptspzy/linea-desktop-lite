@@ -82,6 +82,21 @@ private func isHanCharacter(_ character: Character) -> Bool {
   }
 }
 
+private let incompleteChunkBoundarySuffixes: [String] = [
+  "就是说", "我觉得", "我认为",
+  "这个", "那个", "就是", "然后", "因为", "所以", "但是", "不过", "如果", "虽然",
+  "而且", "或者", "其实", "另外", "其中", "的话", "我想", "我要", "我把", "需要", "应该", "可以",
+  "把", "给", "在", "对", "从", "向", "跟", "和", "与", "为", "被", "让", "将", "的", "地", "得",
+]
+
+private func softenIncompleteChunkBoundary(in result: inout String) {
+  guard result.last == "。" else { return }
+  let withoutPeriod = result.dropLast()
+  if incompleteChunkBoundarySuffixes.contains(where: { withoutPeriod.hasSuffix($0) }) {
+    result.removeLast()
+  }
+}
+
 func mergedTranscriptParts(_ parts: [String], maximumOverlap: Int = 80) -> String {
   var result = ""
   for rawPart in parts {
@@ -115,6 +130,9 @@ func mergedTranscriptParts(_ parts: [String], maximumOverlap: Int = 80) -> Strin
         remainder = part[right[count].range.lowerBound...]
         break
       }
+    }
+    if !remainder.isEmpty {
+      softenIncompleteChunkBoundary(in: &result)
     }
     if let last = result.last, let first = remainder.first,
        !last.isWhitespace, !first.isWhitespace,

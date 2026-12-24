@@ -27,6 +27,17 @@ struct LivePauseChunker: Sendable {
     var maxContinuousSamples: Int { max(1, Int((Double(sampleRate) * maxContinuousChunk).rounded())) }
     var forcedSearchSamples: Int { max(1, Int((Double(sampleRate) * forcedCutSearchWindow).rounded())) }
     var forcedOverlapSamples: Int { max(0, Int((Double(sampleRate) * forcedCutOverlap).rounded())) }
+
+    /// Dictation preset that avoids slicing audio on brief mid-sentence thinking pauses
+    /// (preventing ASR models from injecting artificial periods at every breath/hesitation)
+    /// while still pre-chunking long multi-sentence recordings on genuine >= 0.90s pauses.
+    static var relaxedDictation: Configuration {
+      var config = Configuration()
+      config.minSpeechBeforeCut = 8.0
+      config.pauseDuration = 0.90
+      config.maxContinuousChunk = 18.0
+      return config
+    }
   }
 
   let configuration: Configuration

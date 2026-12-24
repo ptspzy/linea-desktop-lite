@@ -11,23 +11,16 @@ struct VoiceInputPageView: View {
     let theme = LineaTheme(scheme: colorScheme)
     ScrollView {
       VStack(alignment: .leading, spacing: 24) {
-        captureStage(theme: theme)
+        if !viewModel.isSetupComplete {
+          guidedOnboardingSection(theme: theme)
+        } else {
+          captureStage(theme: theme)
+        }
 
-        if !viewModel.microphoneAuthorized || !viewModel.accessibilityAuthorized {
-          LineaStatusNotice(
-            tone: .warning,
-            message: "需要系统权限才能全局听写并自动上屏"
-          ) {
-            HStack(spacing: 8) {
-              if !viewModel.microphoneAuthorized {
-                Button("授权麦克风") { viewModel.onFixMicrophone?() }
-                  .buttonStyle(LineaQuietButtonStyle(compact: true))
-              }
-              if !viewModel.accessibilityAuthorized {
-                Button("开启辅助功能") { viewModel.onFixAccessibility?() }
-                  .buttonStyle(LineaInkButtonStyle(compact: true))
-              }
-            }
+        if let audioNotice = viewModel.audioRouteNotice {
+          LineaStatusNotice(tone: .info, message: audioNotice) {
+            Button("知道了") { viewModel.audioRouteNotice = nil }
+              .buttonStyle(LineaQuietButtonStyle(compact: true))
           }
         }
 
@@ -57,6 +50,137 @@ struct VoiceInputPageView: View {
       .frame(maxWidth: .infinity, alignment: .leading)
     }
     .lineaSoftScrollEdge()
+  }
+
+  private func guidedOnboardingSection(theme: LineaTheme) -> some View {
+    let rec = viewModel.hardwareRecommendation
+    let step1Done = viewModel.hasActiveInstalledModel
+    let step2Done = viewModel.microphoneAuthorized && viewModel.accessibilityAuthorized
+    let step3Done = step1Done && step2Done && !viewModel.historyEntries.isEmpty
+
+    return VStack(alignment: .leading, spacing: 10) {
+      SectionTitleBar(title: "快速开始（3 步完成配置）", trailing: rec.summaryText)
+
+      LineaGroupedSurface {
+        onboardingStepRow(
+          index: 1,
+          done: step1Done,
+          title: step1Done ? "本地语音模型已就绪（\(viewModel.selectedModelProfile.displayName)）" : "安装推荐语音模型 · \(rec.profile.displayName)",
+          caption: step1Done ? "完全离线运行，随时可在「模型引擎」切换其他模型" : rec.reason,
+          theme: theme
+        ) {
+          if !step1Done {
+            onboardingModelAction(recommendedProfile: rec.profile)
+          }
+        }
+
+        HairlineDivider().padding(.leading, 16)
+
+        onboardingStepRow(
+          index: 2,
+          done: step2Done,
+          title: step2Done ? "麦克风与辅助功能已授权" : "授权麦克风与辅助功能",
+          caption: "仅用于本地收音与自动上屏到当前光标，录音不离开本机",
+          theme: theme
+        ) {
+          if !step2Done {
+            HStack(spacing: 8) {
+              if !viewModel.microphoneAuthorized {
+                Button("授权麦克风") { viewModel.onFixMicrophone?() }
+                  .buttonStyle(LineaQuietButtonStyle(compact: true))
+              }
+              if !viewModel.accessibilityAuthorized {
+                Button("开启辅助功能") { viewModel.onFixAccessibility?() }
+                  .buttonStyle(LineaInkButtonStyle(compact: true))
+              }
+            }
+          }
+        }
+
+        HairlineDivider().padding(.leading, 16)
+
+        onboardingStepRow(
+          index: 3,
+          done: step3Done,
+          title: "按住 \(viewModel.shortcutTitle) 试说一句",
+          caption: "长按说话、松开即上屏；轻按一次也可进入持续录音模式",
+          theme: theme
+        ) {
+          Button(viewModel.isRecording ? "停止录音" : "开始试说") {
+            viewModel.onToggleCapture?()
+          }
+          .buttonStyle(LineaInkButtonStyle(compact: true, danger: viewModel.isRecording))
+          .disabled(!step1Done || !viewModel.microphoneAuthorized || (viewModel.isBusy && !viewModel.isRecording))
+        }
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func onboardingModelAction(recommendedProfile: QwenModelProfile) -> some View {
+    if let dl = viewModel.activeDownload {
+      HStack(spacing: 8) {
+        Text("\(Int(dl.fractionCompleted * 100))%")
+          .font(.system(size: 12, design: .monospaced))
+        Button("取消") { viewModel.onCancelModelDownload?() }
+          .buttonStyle(LineaQuietButtonStyle(compact: true))
+      }
+    } else if let artifact = viewModel.artifactForDownload(profile: recommendedProfile) {
+      HStack(spacing: 8) {
+        Button("导入本地…") { viewModel.onImportLocalModel?(nil) }
+          .buttonStyle(LineaQuietButtonStyle(compact: true))
+          .disabled(!viewModel.canModifyModel)
+        Button("下载推荐模型") { viewModel.onDownloadModel?(artifact) }
+          .buttonStyle(LineaInkButtonStyle(compact: true))
+          .disabled(!viewModel.canModifyModel)
+      }
+    } else {
+      Button("前往模型引擎") { viewModel.selectedTab = .modelEngine }
+        .buttonStyle(LineaInkButtonStyle(compact: true))
+    }
+  }
+
+  private func onboardingStepRow<Accessory: View>(
+    index: Int,
+    done: Bool,
+    title: String,
+    caption: String,
+    theme: LineaTheme,
+    @ViewBuilder accessory: () -> Accessory
+  ) -> some View {
+    HStack(alignment: .center, spacing: 12) {
+      ZStack {
+        Circle()
+          .fill(done ? theme.success : theme.subtleSurface)
+          .frame(width: 22, height: 22)
+        if done {
+          Image(systemName: "checkmark")
+            .font(.system(size: 10.5, weight: .bold))
+            .foregroundColor(.white)
+        } else {
+          Text("\(index)")
+            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+            .foregroundColor(theme.text)
+            .overlay(Circle().stroke(theme.borderStrong, lineWidth: 1).frame(width: 22, height: 22))
+        }
+      }
+
+      VStack(alignment: .leading, spacing: 2) {
+        Text(title)
+          .font(.system(size: 13, weight: .medium))
+          .foregroundColor(theme.text)
+        Text(caption)
+          .font(.system(size: 11.5))
+          .foregroundColor(theme.muted)
+          .lineLimit(2)
+      }
+
+      Spacer(minLength: 12)
+
+      accessory()
+    }
+    .padding(.horizontal, 16)
+    .padding(.vertical, 12)
   }
 
   private func captureStage(theme: LineaTheme) -> some View {
@@ -350,6 +474,22 @@ struct VoiceInputPageView: View {
           .labelsHidden()
           .frame(maxWidth: 260, alignment: .trailing)
           .disabled(viewModel.isBusy)
+        }
+
+        HairlineDivider().padding(.leading, 16)
+
+        LineaSettingsRow("标点风格", caption: viewModel.punctuationStyle.caption) {
+          Picker("", selection: Binding(
+            get: { viewModel.punctuationStyle },
+            set: { viewModel.onSelectPunctuationStyle?($0) }
+          )) {
+            ForEach(PunctuationStyle.allCases, id: \.self) { style in
+              Text(style.shortTitle).tag(style)
+            }
+          }
+          .pickerStyle(.segmented)
+          .labelsHidden()
+          .fixedSize()
         }
 
         HairlineDivider().padding(.leading, 16)

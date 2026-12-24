@@ -477,5 +477,125 @@ func runModelDownloadAndRedesignRegressionTests() async throws {
   let openAIJSON = Data(#"{"choices":[{"message":{"content":"ok"}}]}"#.utf8)
   try redesignExpect(formatLLMConnectionTimingSummary(responseData: openAIJSON, elapsedMs: 512) == "512 ms", "OpenAI response shows total ms")
 
+  // 9. P0 data-safety & reliability regressions: corrupt store backup (no silent wipe), JSON prompt guard,
+  // non-destructive model import, symlink preservation, and overlapping hotword prefix stripping.
+  let corruptVocabURL = tempDir.appendingPathComponent("corrupt-vocab.json")
+  try Data("{broken json".utf8).write(to: corruptVocabURL)
+  do {
+    _ = try upsertPersonalVocabularyEntry(canonical: "KeepSafe", aliases: [], to: corruptVocabURL)
+    throw RedesignRegressionFailure(description: "Corrupt vocabulary file should throw instead of wiping")
+  } catch is PersonalVocabularyError {
+    let files = try FileManager.default.contentsOfDirectory(atPath: tempDir.path)
+    try redesignExpect(files.contains(where: { $0.hasPrefix("corrupt-vocab-corrupt-") }), "Corrupt vocab backed up before error")
+  }
+
+  let corruptPhrasesURL = tempDir.appendingPathComponent("corrupt-phrases.json")
+  try Data("{broken json".utf8).write(to: corruptPhrasesURL)
+  do {
+    _ = try upsertQuickPhrase(trigger: "公司邮箱", expansion: "a@b.com", to: corruptPhrasesURL)
+    throw RedesignRegressionFailure(description: "Corrupt quick phrases file should throw instead of wiping")
+  } catch is QuickPhraseError {
+    let files = try FileManager.default.contentsOfDirectory(atPath: tempDir.path)
+    try redesignExpect(files.contains(where: { $0.hasPrefix("corrupt-phrases-corrupt-") }), "Corrupt quick phrases backed up before error")
+  }
+
+  let shortPhraseURL = tempDir.appendingPathComponent("short-phrases.json")
+  do {
+    _ = try upsertQuickPhrase(trigger: "a", expansion: "too short", to: shortPhraseURL)
+    throw RedesignRegressionFailure(description: "Single-char quick phrase trigger must be rejected")
+  } catch is QuickPhraseError {}
+
+  var resultOnlyOverrides = SystemPromptOverrides.default
+  resultOnlyOverrides.setCustomPrompt("请返回处理后的 \"result\" 内容即可。", for: .polishZH)
+  try redesignExpect(
+    resultOnlyOverrides.effectivePrompt(for: .polishZH).contains("{\"result\""),
+    "Prompt mentioning result without json must still append JSON contract"
+  )
+
+  let keepSourceRoot = tempDir.appendingPathComponent("keep-source-models", isDirectory: true)
+  let sampleModelData = Data("mock-non-destructive-model-payload".utf8)
+  let sampleModelDigest = SHA256.hash(data: sampleModelData).map { String(format: "%02x", $0) }.joined()
+  let sampleArtifact = QwenModelArtifact(
+    profile: .qwen0_6B,
+    filename: "qwen3-asr-0.6b-q4_k.gguf",
+    size: sampleModelData.count,
+    sha256: sampleModelDigest,
+    variantLabel: "Test"
+  )
+  let sourceModelFile = tempDir.appendingPathComponent("user-downloaded-model.gguf")
+  try sampleModelData.write(to: sourceModelFile)
+  _ = try installQwenModel(
+    from: sourceModelFile,
+    expectedProfile: .qwen0_6B,
+    modelsRoot: keepSourceRoot,
+    catalog: [sampleArtifact],
+    removeSource: false
+  )
+  try redesignExpect(FileManager.default.fileExists(atPath: sourceModelFile.path), "Non-destructive import preserves user source file")
+
+  let symlinkSource = tempDir.appendingPathComponent("symlink-model.gguf")
+  try FileManager.default.createSymbolicLink(at: symlinkSource, withDestinationURL: sourceModelFile)
+  let symlinkRoot = tempDir.appendingPathComponent("symlink-models", isDirectory: true)
+  _ = try installQwenModel(
+    from: symlinkSource,
+    expectedProfile: .qwen0_6B,
+    modelsRoot: symlinkRoot,
+    catalog: [sampleArtifact],
+    removeSource: true
+  )
+  try redesignExpect(FileManager.default.fileExists(atPath: sourceModelFile.path), "Symlink import must never delete target file")
+
+  try redesignExpect(
+    stripEchoedHotwords(
+      from: "The following words may appear in the audio: dev, develop。今天发布新版本",
+      hotwords: ["dev", "develop"]
+    ) == "今天发布新版本",
+    "Longest-first hotword stripping avoids leaving suffix fragments"
+  )
+  try redesignExpect(
+    stripEchoedHotwords(from: "以下是普通话的句子。测试通过", hotwords: []) == "测试通过",
+    "Whisper initial prompt echo stripped even when hotwords are empty"
+  )
+
+  // 10. Phase 2 regressions: hardware-tier model recommendation, relaxed dictation pause chunker, and LLM punctuation style instruction.
+  let rec36 = recommendedASRProfile(physicalMemoryBytes: 36 * 1_073_741_824, isAppleSilicon: true)
+  try redesignExpect(rec36.profile == .qwen1_7B && rec36.memoryGB == 36, "36 GB Apple Silicon recommends 1.7B")
+  let rec16 = recommendedASRProfile(physicalMemoryBytes: 16 * 1_073_741_824, isAppleSilicon: true)
+  try redesignExpect(rec16.profile == .qwen0_6B && rec16.memoryGB == 16, "16 GB Apple Silicon recommends 0.6B")
+  let recIntel = recommendedASRProfile(physicalMemoryBytes: 16 * 1_073_741_824, isAppleSilicon: false)
+  try redesignExpect(recIntel.profile == .senseVoiceSmall, "Intel Mac recommends SenseVoice-Small")
+
+  var relaxedChunker = LivePauseChunker(configuration: .relaxedDictation)
+  var briefThinkingPause = [Float](repeating: 0.001, count: 16_000 * 8)
+  for i in 0..<(16_000 * 5) { briefThinkingPause[i] = 0.25 * Float(sin(Double(i) * 0.13)) }
+  for i in Int(16_000 * 5.6)..<(16_000 * 8) { briefThinkingPause[i] = 0.25 * Float(sin(Double(i) * 0.17)) }
+  try redesignExpect(
+    relaxedChunker.consume(samples: briefThinkingPause).isEmpty,
+    "Relaxed dictation chunker must not slice audio on a brief 0.6s mid-sentence thinking pause"
+  )
+
+  let spaceStyleBody = try buildLLMCorrectionRequestBody(
+    transcript: "明天开会",
+    context: .empty,
+    glossary: [],
+    config: customLLMConfig,
+    punctuationStyle: .spaceOnPause
+  )
+  try redesignExpect(
+    String(decoding: spaceStyleBody, as: UTF8.self).contains("停顿用单个空格分隔"),
+    "LLM request propagates spaceOnPause punctuation style"
+  )
+  let noneStyleBody = try buildLLMCorrectionRequestBody(
+    transcript: "明天开会",
+    context: .empty,
+    glossary: [],
+    config: customLLMConfig,
+    punctuationStyle: .none
+  )
+  try redesignExpect(
+    String(decoding: noneStyleBody, as: UTF8.self).contains("不要输出任何日常标点符号"),
+    "LLM request propagates none punctuation style"
+  )
+
   print("PASS: multi-engine ASR, model downloader & mirrors, quick phrases, vocab CRUD, and custom system prompts")
 }

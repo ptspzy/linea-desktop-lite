@@ -5,7 +5,7 @@
   <key>CFBundleExecutable</key>
   <string>Linea Lite</string>
   <key>CFBundleIdentifier</key>
-  <string>io.github.linea.desktop-lite</string>
+  <string>com.linea.lite</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleName</key>
@@ -13,17 +13,23 @@
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.3.0</string>
+  <string>0.4.0</string>
   <key>CFBundleVersion</key>
-  <string>22</string>
+  <string>24</string>
+  <key>LineaUpdatePublicKey</key>
+  <string>oEONA4lmuKcNsMLoMcTbAnAExrYV+G1aXSuuvK7oGzM=</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.productivity</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>LSUIElement</key>
   <true/>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSHumanReadableCopyright</key>
+  <string>Copyright © 2026 Linea. All rights reserved.</string>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Linea Lite records microphone audio for local dictation.</string>
+  <string>Linea Lite 需要访问麦克风以在本地完成语音输入。 / Linea Lite records microphone audio for local dictation.</string>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsLocalNetworking</key>

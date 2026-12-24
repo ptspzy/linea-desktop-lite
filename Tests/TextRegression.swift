@@ -529,6 +529,48 @@ func runTextRegressionTests() throws {
   expectTextRegression(formattedCJKSpacing("查看docs/中文/README.md文档"), "查看 docs/中文/README.md 文档")
   expectTextRegression(normalizedChatSingleSentencePunctuation("好的..."), "好的...")
 
+  // P0-12 crash regression: stray Unicode combining marks / non-aligned UTF-16 boundaries in list formatters must never crash.
+  for adversarialList in [
+    "1. \u{0301}第一项 2. \u{0301}第二项",
+    "第一，\u{0301}核对需求 第二，\u{0301}提交代码",
+    "总结：1. a\u{0301} 2. b\u{0301}",
+    "\u{0301}1. alpha 2. beta",
+  ] {
+    let formatted = formattedTranscript(adversarialList, paragraphBreaks: true)
+    expectTextRegression(!formatted.isEmpty)
+  }
+
+  // Pause-punctuation suppression & PunctuationStyle regressions (.smart / .spaceOnPause / .none) + chunk boundary smoothing.
+  expectTextRegression(formattedTranscript("我把。这个接口的，代码改好了。"), "我把这个接口的代码改好了")
+  expectTextRegression(formattedTranscript("其中。还有另一个问题。"), "其中还有另一个问题")
+  expectTextRegression(formattedTranscript("请保留“我把，它放这里”原话。"), "请保留“我把，它放这里”原话")
+  expectTextRegression(
+    formattedTranscript("另外，这些内容的话，需要解决一个问题。其中还有另一个问题。", punctuationStyle: .spaceOnPause),
+    "另外 这些内容的话 需要解决一个问题 其中还有另一个问题"
+  )
+  expectTextRegression(
+    formattedTranscript("今天把v0.4.0的src/main.swift和3.14改好了，可以发布吗？", cjkLatinSpacing: true, punctuationStyle: .spaceOnPause),
+    "今天把 v0.4.0 的 src/main.swift 和 3.14 改好了 可以发布吗？"
+  )
+  expectTextRegression(
+    formattedTranscript("支持三个环境：1开发，2测试，3生产。", punctuationStyle: .spaceOnPause),
+    "支持三个环境：\n1. 开发\n2. 测试\n3. 生产"
+  )
+  expectTextRegression(
+    formattedTranscript("另外，这些内容的话，需要解决一个问题。", punctuationStyle: .none),
+    "另外这些内容的话需要解决一个问题"
+  )
+  expectTextRegression(
+    formattedTranscript("检查v0.4.0的3.14参数，然后发布。", cjkLatinSpacing: true, punctuationStyle: .none),
+    "检查 v0.4.0 的 3.14 参数然后发布"
+  )
+  expectTextRegression(
+    formattedTranscript("check v0.4.0, then run 3.14 test.", punctuationStyle: .none),
+    "check v0.4.0 then run 3.14 test"
+  )
+  expectTextRegression(mergedTranscriptParts(["我今天想把。", "这个接口改好。"]), "我今天想把这个接口改好。")
+  expectTextRegression(mergedTranscriptParts(["第一句说完了。", "第二句也说完了。"]), "第一句说完了。第二句也说完了。")
+
   print("PASS: text regression tests")
 }
 

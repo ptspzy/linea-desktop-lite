@@ -9,8 +9,13 @@ private func updateExpect(_ condition: Bool, _ message: String) throws {
   if !condition { throw UpdateRegressionFailure(description: message) }
 }
 
-private func updateRejects(_ body: () throws -> Void) throws {
-  do { try body() } catch { return }
+private func updateRejects(
+  _ expected: AppUpdateError? = nil, _ body: () throws -> Void
+) throws {
+  do { try body() } catch {
+    if let expected { try updateExpect(error as? AppUpdateError == expected, "Unexpected failure: \(error)") }
+    return
+  }
   throw UpdateRegressionFailure(description: "Expected update validation to reject input")
 }
 
@@ -317,6 +322,65 @@ func runUpdateRegressionTests() async throws {
   try updateExpect(enterpriseGenerated.status == 0, "Enterprise manifest generator succeeded")
   try updateExpect(try AppUpdate.parseManifest(enterpriseGenerated.data).downloadURL.absoluteString == enterpriseDownload,
                    "Enterprise manifest schema agrees")
+
+  // Ed25519 manifest signature + releaseNotes + Team ID DMG signature verification + allowOverwrite tests.
+  let signingKey = Curve25519.Signing.PrivateKey()
+  let publicKeyBase64 = signingKey.publicKey.rawRepresentation.base64EncodedString()
+  let validSig = try signingKey.signature(for: manifest.canonicalSigningPayload).base64EncodedString()
+  let signedManifest = AppUpdateManifest(
+    schemaVersion: manifest.schemaVersion,
+    version: manifest.version,
+    minimumSystemVersion: manifest.minimumSystemVersion,
+    downloadURL: manifest.downloadURL,
+    sha256: manifest.sha256,
+    byteCount: manifest.byteCount,
+    signature: validSig,
+    releaseNotes: "修复剪贴板保护与音频恢复"
+  )
+  let signedData = try JSONEncoder().encode(signedManifest)
+  let parsedSigned = try AppUpdate.parseManifest(signedData, pinnedPublicKeyBase64: publicKeyBase64)
+  try updateExpect(parsedSigned.releaseNotes == "修复剪贴板保护与音频恢复", "Signed manifest preserves releaseNotes")
+  try updateRejects(AppUpdateError.signatureVerificationFailed) {
+    _ = try AppUpdate.parseManifest(encoded, pinnedPublicKeyBase64: publicKeyBase64)
+  }
+  let tamperedSigned = AppUpdateManifest(
+    schemaVersion: manifest.schemaVersion,
+    version: "9.9.9",
+    minimumSystemVersion: manifest.minimumSystemVersion,
+    downloadURL: manifest.downloadURL,
+    sha256: manifest.sha256,
+    byteCount: manifest.byteCount,
+    signature: validSig
+  )
+  try updateRejects(AppUpdateError.signatureVerificationFailed) {
+    _ = try AppUpdate.parseManifest(try JSONEncoder().encode(tamperedSigned), pinnedPublicKeyBase64: publicKeyBase64)
+  }
+  // Generator Ed25519 signing agreement with Swift CryptoKit verifier.
+  let signedProcess = Process()
+  let signedPipe = Pipe()
+  signedProcess.executableURL = URL(fileURLWithPath: "/bin/bash")
+  signedProcess.arguments = [script.path, source.path, manifest.version, manifest.downloadURL.absoluteString]
+  var signedEnv = ProcessInfo.processInfo.environment
+  signedEnv["LINEA_UPDATE_SIGNING_KEY_BASE64"] = signingKey.rawRepresentation.base64EncodedString()
+  signedEnv["LINEA_UPDATE_RELEASE_NOTES"] = "Signed release notes"
+  signedProcess.environment = signedEnv
+  signedProcess.standardOutput = signedPipe
+  signedProcess.standardError = FileHandle.nullDevice
+  try signedProcess.run()
+  let generatedSignedData = signedPipe.fileHandleForReading.readDataToEndOfFile()
+  signedProcess.waitUntilExit()
+  try updateExpect(signedProcess.terminationStatus == 0, "Signed manifest generator succeeded")
+  let verifiedGenerated = try AppUpdate.parseManifest(generatedSignedData, pinnedPublicKeyBase64: publicKeyBase64)
+  try updateExpect(verifiedGenerated.releaseNotes == "Signed release notes", "Generator Ed25519 signature verified by Swift")
+  // Unsigned fixture DMG must fail Apple Developer Team ID verification when expectedTeamID is set.
+  try updateRejects(AppUpdateError.signatureVerificationFailed) {
+    try AppUpdate.verifyDMGCodeSignature(at: source, expectedTeamID: "7PMBP42M84")
+  }
+  // User-confirmed NSSavePanel replacement (allowOverwrite: true) atomically replaces existing .dmg.
+  let overwritten = try await AppUpdate.downloadVerified(
+    manifest, to: target, allowOverwrite: true, expectedTeamID: nil, configuration: configuration
+  )
+  try updateExpect(try Data(contentsOf: overwritten) == updateDMGFixture, "allowOverwrite replaces existing regular DMG")
   for arguments in [
     [], [source.path, "1.0-beta", manifest.downloadURL.absoluteString],
     [source.path, "1", "http://cdn.example.com/file.dmg"],
