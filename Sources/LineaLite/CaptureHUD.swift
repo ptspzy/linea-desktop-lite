@@ -1,6 +1,159 @@
 import AppKit
 import QuartzCore
 
+struct HUDScreenMetrics: Equatable, Sendable {
+  let frame: NSRect
+  let visibleFrame: NSRect
+  let safeAreaTop: CGFloat
+  let safeAreaLeft: CGFloat
+  let safeAreaBottom: CGFloat
+  let safeAreaRight: CGFloat
+
+  init(
+    frame: NSRect,
+    visibleFrame: NSRect,
+    safeAreaTop: CGFloat = 0,
+    safeAreaLeft: CGFloat = 0,
+    safeAreaBottom: CGFloat = 0,
+    safeAreaRight: CGFloat = 0
+  ) {
+    self.frame = frame
+    self.visibleFrame = visibleFrame
+    self.safeAreaTop = max(0, safeAreaTop)
+    self.safeAreaLeft = max(0, safeAreaLeft)
+    self.safeAreaBottom = max(0, safeAreaBottom)
+    self.safeAreaRight = max(0, safeAreaRight)
+  }
+
+  @MainActor
+  init(screen: NSScreen) {
+    let insets = screen.safeAreaInsets
+    self.init(
+      frame: screen.frame,
+      visibleFrame: screen.visibleFrame,
+      safeAreaTop: insets.top,
+      safeAreaLeft: insets.left,
+      safeAreaBottom: insets.bottom,
+      safeAreaRight: insets.right
+    )
+  }
+
+  /// Usable screen region strictly inside both `visibleFrame` (menu bar & Dock) and hardware
+  /// `safeAreaInsets` (MacBook camera notch, even in fullscreen when the menu bar auto-hides).
+  var safeVisibleFrame: NSRect {
+    let minX = max(visibleFrame.minX, frame.minX + safeAreaLeft)
+    let maxX = min(visibleFrame.maxX, frame.maxX - safeAreaRight)
+    let minY = max(visibleFrame.minY, frame.minY + safeAreaBottom)
+    let maxY = min(visibleFrame.maxY, frame.maxY - safeAreaTop)
+    return NSRect(
+      x: minX,
+      y: minY,
+      width: max(0, maxX - minX),
+      height: max(0, maxY - minY)
+    )
+  }
+}
+
+enum HUDLayout {
+  static func resolveScreenIndex(
+    screens: [HUDScreenMetrics],
+    anchorRect: NSRect?,
+    mouseLocation: NSPoint?,
+    keyWindowFrame: NSRect?,
+    mainScreenIndex: Int?
+  ) -> Int? {
+    guard !screens.isEmpty else { return nil }
+    if let anchor = anchorRect {
+      let center = NSPoint(x: anchor.midX, y: anchor.midY)
+      if let index = screens.firstIndex(where: { $0.frame.contains(center) }) {
+        return index
+      }
+      var bestIndex: Int?
+      var bestArea: CGFloat = 0
+      for (index, screen) in screens.enumerated() {
+        let overlap = screen.frame.intersection(anchor)
+        if !overlap.isNull {
+          let area = overlap.width * overlap.height
+          if area > bestArea {
+            bestArea = area
+            bestIndex = index
+          }
+        }
+      }
+      if let bestIndex {
+        return bestIndex
+      }
+    }
+    if let mouse = mouseLocation,
+       let index = screens.firstIndex(where: { NSMouseInRect(mouse, $0.frame, false) }) {
+      return index
+    }
+    if let keyFrame = keyWindowFrame {
+      let center = NSPoint(x: keyFrame.midX, y: keyFrame.midY)
+      if let index = screens.firstIndex(where: { $0.frame.contains(center) }) {
+        return index
+      }
+    }
+    if let mainScreenIndex, screens.indices.contains(mainScreenIndex) {
+      return mainScreenIndex
+    }
+    return 0
+  }
+
+  static func capsuleFrame(pillSize: NSSize, on screen: HUDScreenMetrics) -> NSRect {
+    let safe = screen.safeVisibleFrame
+    let padX = min(CGFloat(12), max(0, (safe.width - pillSize.width) / 2))
+    let minX = safe.minX + padX
+    let maxX = max(minX, safe.maxX - pillSize.width - padX)
+    let clampedX = min(max(safe.midX - pillSize.width / 2, minX), maxX)
+
+    let preferredY = max(safe.minY + 24, screen.frame.minY + 104)
+    let minY = safe.minY
+    let maxY = max(minY, safe.maxY - pillSize.height)
+    let clampedY = min(max(preferredY, minY), maxY)
+    return NSRect(x: clampedX, y: clampedY, width: pillSize.width, height: pillSize.height)
+  }
+
+  static func livePreviewFrame(
+    bubbleSize: NSSize,
+    capsuleFrame: NSRect,
+    anchorRect: NSRect?,
+    on screen: HUDScreenMetrics
+  ) -> NSRect {
+    let safe = screen.safeVisibleFrame
+    if let anchor = anchorRect {
+      let padX = min(CGFloat(16), max(0, (safe.width - bubbleSize.width) / 2))
+      let minX = safe.minX + padX
+      let maxX = max(minX, safe.maxX - bubbleSize.width - padX)
+      let clampedX = min(max(anchor.midX - bubbleSize.width / 2, minX), maxX)
+
+      let padY = min(CGFloat(12), max(0, (safe.height - bubbleSize.height) / 2))
+      let minY = safe.minY + padY
+      let maxY = max(minY, safe.maxY - bubbleSize.height - padY)
+      let aboveY = anchor.maxY + 12
+      let y: CGFloat
+      if aboveY + bubbleSize.height <= safe.maxY - padY {
+        y = min(max(aboveY, minY), maxY)
+      } else {
+        let belowY = anchor.minY - bubbleSize.height - 12
+        y = min(max(belowY, minY), maxY)
+      }
+      return NSRect(x: clampedX, y: y, width: bubbleSize.width, height: bubbleSize.height)
+    }
+
+    let padX = min(CGFloat(20), max(0, (safe.width - bubbleSize.width) / 2))
+    let minX = safe.minX + padX
+    let maxX = max(minX, safe.maxX - bubbleSize.width - padX)
+    let clampedX = min(max(capsuleFrame.midX - bubbleSize.width / 2, minX), maxX)
+
+    let topPad = min(CGFloat(16), max(0, (safe.height - bubbleSize.height) / 2))
+    let minY = safe.minY
+    let maxY = max(minY, safe.maxY - bubbleSize.height - topPad)
+    let y = min(max(capsuleFrame.maxY + 10, minY), maxY)
+    return NSRect(x: clampedX, y: y, width: bubbleSize.width, height: bubbleSize.height)
+  }
+}
+
 @MainActor
 final class CaptureHUD {
   private let size = NSSize(width: 118, height: 30)
@@ -25,6 +178,7 @@ final class CaptureHUD {
 
   var isLivePreviewVisible: Bool { previewPanel.isVisible }
   var livePreviewText: String { previewLabel.stringValue }
+  var panelFrameForTesting: NSRect { panel.frame }
   var livePreviewFrameForTesting: NSRect { previewPanel.frame }
 
   init() {
@@ -237,8 +391,20 @@ final class CaptureHUD {
       return result
     }
 
-    let screen = screenForLivePreview()
-    let maxTextWidth = min(500, max(220, (screen?.visibleFrame.width ?? 800) - 88))
+    let previousScreen = currentScreen
+    let screen = resolvedScreen()
+    currentScreen = screen
+    if panel.isVisible, let screen, previousScreen !== screen {
+      let syncedCapsuleFrame = HUDLayout.capsuleFrame(
+        pillSize: panel.frame.size,
+        on: HUDScreenMetrics(screen: screen)
+      )
+      if panel.frame != syncedCapsuleFrame {
+        panel.setFrame(syncedCapsuleFrame, display: true)
+      }
+    }
+    let safeWidth = screen.map { HUDScreenMetrics(screen: $0).safeVisibleFrame.width } ?? 800
+    let maxTextWidth = min(500, max(220, safeWidth - 88))
     var displayConfirmed = cleanConfirmed
     var displayDraft = cleanDraft
     var attributed = makeAttributed(confirmedText: displayConfirmed, draftText: displayDraft)
@@ -433,7 +599,8 @@ final class CaptureHUD {
     message.textColor = color
     message.alignment = .center
     message.lineBreakMode = .byTruncatingTail
-    let maxPillWidth = max(240, ((currentScreen ?? activeScreen())?.visibleFrame.width ?? 800) - 48)
+    let safeWidth = (currentScreen ?? resolvedScreen()).map { HUDScreenMetrics(screen: $0).safeVisibleFrame.width } ?? 800
+    let maxPillWidth = max(240, safeWidth - 48)
     let pillWidth = min(maxPillWidth, max(size.width, ceil(message.intrinsicContentSize.width) + 18))
     let pillSize = NSSize(width: pillWidth, height: size.height)
     let root = makeRoot(customSize: pillSize)
@@ -495,7 +662,7 @@ final class CaptureHUD {
     let pillSize = customSize ?? size
     let root = CALayer()
     root.frame = NSRect(origin: .zero, size: pillSize)
-    root.contentsScale = activeScreen()?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+    root.contentsScale = (currentScreen ?? resolvedScreen())?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
     root.backgroundColor = error
       ? NSColor(srgbRed: 0.12, green: 0.095, blue: 0.092, alpha: 0.92).cgColor
       : NSColor(srgbRed: 0.118, green: 0.114, blue: 0.106, alpha: 0.92).cgColor
@@ -518,67 +685,57 @@ final class CaptureHUD {
     panel.orderFrontRegardless()
   }
 
-  private func activeScreen() -> NSScreen? {
-    if let anchor = previewAnchorRect {
-      let center = NSPoint(x: anchor.midX, y: anchor.midY)
-      if let matched = NSScreen.screens.first(where: { $0.frame.contains(center) }) {
-        return matched
-      }
+  private func resolvedScreen() -> NSScreen? {
+    let screens = NSScreen.screens
+    guard !screens.isEmpty else { return nil }
+    if previewAnchorRect == nil,
+       let currentScreen, screens.contains(where: { $0 === currentScreen }) {
+      return currentScreen
     }
-    let mouse = NSEvent.mouseLocation
-    return NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
+    let metrics = screens.map(HUDScreenMetrics.init(screen:))
+    let mainIndex = NSScreen.main.flatMap { main in screens.firstIndex(where: { $0 === main }) }
+    let keyWindowFrame = NSApp.keyWindow?.frame
+    guard let index = HUDLayout.resolveScreenIndex(
+      screens: metrics,
+      anchorRect: previewAnchorRect,
+      mouseLocation: NSEvent.mouseLocation,
+      keyWindowFrame: keyWindowFrame,
+      mainScreenIndex: mainIndex
+    ) else {
+      return NSScreen.main
+    }
+    return screens[index]
   }
 
   private func panelFrame(for pillSize: NSSize? = nil) -> NSRect {
     let pill = pillSize ?? size
-    let screen = (previewAnchorRect == nil ? currentScreen : nil) ?? activeScreen()
+    let screen = resolvedScreen()
     currentScreen = screen
     guard let screen else { return NSRect(x: 420, y: 80, width: pill.width, height: pill.height) }
-    let minY = max(screen.visibleFrame.minY + 24, screen.frame.minY + 104)
-    return NSRect(
-      x: screen.frame.midX - pill.width / 2,
-      y: minY,
-      width: pill.width,
-      height: pill.height
-    )
-  }
-
-  private func screenForLivePreview() -> NSScreen? {
-    if let anchor = previewAnchorRect {
-      let center = NSPoint(x: anchor.midX, y: anchor.midY)
-      if let matched = NSScreen.screens.first(where: { $0.frame.contains(center) }) {
-        currentScreen = matched
-        return matched
-      }
-    }
-    return currentScreen ?? activeScreen()
+    return HUDLayout.capsuleFrame(pillSize: pill, on: HUDScreenMetrics(screen: screen))
   }
 
   private func livePreviewFrame(for bubbleSize: NSSize) -> NSRect {
-    let screen = screenForLivePreview()
-    let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-    if let anchor = previewAnchorRect {
-      let minX = visible.minX + 16
-      let maxX = max(minX, visible.maxX - bubbleSize.width - 16)
-      let clampedX = min(max(anchor.midX - bubbleSize.width / 2, minX), maxX)
-      let aboveY = anchor.maxY + 12
-      let y: CGFloat
-      if aboveY + bubbleSize.height <= visible.maxY - 12 {
-        y = max(visible.minY + 12, aboveY)
-      } else {
-        let belowY = anchor.minY - bubbleSize.height - 12
-        let maxY = max(visible.minY + 12, visible.maxY - bubbleSize.height - 12)
-        y = min(max(belowY, visible.minY + 12), maxY)
-      }
-      return NSRect(x: clampedX, y: y, width: bubbleSize.width, height: bubbleSize.height)
+    let screen = resolvedScreen()
+    currentScreen = screen
+    let metrics = screen.map(HUDScreenMetrics.init(screen:))
+      ?? HUDScreenMetrics(
+        frame: NSRect(x: 0, y: 0, width: 1280, height: 800),
+        visibleFrame: NSRect(x: 0, y: 0, width: 1280, height: 800)
+      )
+    let baseFrame: NSRect
+    if panel.isVisible,
+       metrics.frame.contains(NSPoint(x: panel.frame.midX, y: panel.frame.midY)) {
+      baseFrame = panel.frame
+    } else {
+      baseFrame = HUDLayout.capsuleFrame(pillSize: panel.isVisible ? panel.frame.size : size, on: metrics)
     }
-    let baseFrame = panel.isVisible ? panel.frame : panelFrame()
-    let rawX = baseFrame.midX - bubbleSize.width / 2
-    let minX = visible.minX + 20
-    let maxX = max(minX, visible.maxX - bubbleSize.width - 20)
-    let clampedX = min(max(rawX, minX), maxX)
-    let y = min(baseFrame.maxY + 10, visible.maxY - bubbleSize.height - 16)
-    return NSRect(x: clampedX, y: y, width: bubbleSize.width, height: bubbleSize.height)
+    return HUDLayout.livePreviewFrame(
+      bubbleSize: bubbleSize,
+      capsuleFrame: baseFrame,
+      anchorRect: previewAnchorRect,
+      on: metrics
+    )
   }
 
   private func repositionLivePreview() {

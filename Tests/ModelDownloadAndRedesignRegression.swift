@@ -108,6 +108,133 @@ private final class MockModelDownloadProtocol: URLProtocol, @unchecked Sendable 
   override func stopLoading() {}
 }
 
+private final class RetryAndFallbackMockProtocol: URLProtocol, @unchecked Sendable {
+  struct RecordedRequest: Sendable {
+    let host: String
+    let path: String
+    let range: String?
+  }
+
+  private static let lock = NSLock()
+  nonisolated(unsafe) private static var recorded: [RecordedRequest] = []
+  nonisolated(unsafe) private static var attemptsByKey: [String: Int] = [:]
+
+  static func reset() {
+    lock.withLock {
+      recorded.removeAll()
+      attemptsByKey.removeAll()
+    }
+  }
+
+  static func snapshotRequests() -> [RecordedRequest] {
+    lock.withLock { recorded }
+  }
+
+  private static func nextAttempt(host: String, path: String, range: String?) -> Int {
+    lock.withLock {
+      recorded.append(RecordedRequest(host: host, path: path, range: range))
+      let key = "\(host)\(path)"
+      let next = (attemptsByKey[key] ?? 0) + 1
+      attemptsByKey[key] = next
+      return next
+    }
+  }
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {
+    guard let url = request.url else { return }
+    let host = url.host?.lowercased() ?? ""
+    let path = url.path
+    let rangeHeader = request.value(forHTTPHeaderField: "Range")
+    let attempt = Self.nextAttempt(host: host, path: path, range: rangeHeader)
+
+    if path.hasSuffix("/strict-404.gguf") {
+      let response = HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocolDidFinishLoading(self)
+      return
+    }
+
+    if path.hasSuffix("/custom-503.gguf") || path.hasSuffix("/backoff-cancel.gguf") {
+      let response = HTTPURLResponse(url: url, statusCode: 503, httpVersion: "HTTP/1.1", headerFields: nil)!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocolDidFinishLoading(self)
+      return
+    }
+
+    if path.hasSuffix("/fallback-from-mirror.gguf") {
+      if host == "hf-mirror.com" {
+        client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+        return
+      }
+      serveFullPayload(url: url)
+      return
+    }
+
+    if path.hasSuffix("/fallback-from-official.gguf") {
+      if host == "huggingface.co" {
+        client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+        return
+      }
+      serveFullPayload(url: url)
+      return
+    }
+
+    if path.hasSuffix("/retry-flaky.gguf") {
+      if attempt == 1 {
+        let response = HTTPURLResponse(url: url, statusCode: 503, httpVersion: "HTTP/1.1", headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocolDidFinishLoading(self)
+        return
+      }
+      if attempt == 2 {
+        client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+        return
+      }
+      if let rangeHeader,
+         rangeHeader.hasPrefix("bytes="),
+         rangeHeader.hasSuffix("-"),
+         let offset = Int(rangeHeader.dropFirst(6).dropLast()),
+         offset > 0, offset < mockModelPayload.count {
+        let slice = mockModelPayload.subdata(in: offset..<mockModelPayload.count)
+        let response = HTTPURLResponse(
+          url: url,
+          statusCode: 206,
+          httpVersion: "HTTP/1.1",
+          headerFields: [
+            "Content-Length": String(slice.count),
+            "Content-Range": "bytes \(offset)-\(mockModelPayload.count - 1)/\(mockModelPayload.count)",
+          ]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: slice)
+        client?.urlProtocolDidFinishLoading(self)
+        return
+      }
+      serveFullPayload(url: url)
+      return
+    }
+
+    serveFullPayload(url: url)
+  }
+
+  private func serveFullPayload(url: URL) {
+    let response = HTTPURLResponse(
+      url: url,
+      statusCode: 200,
+      httpVersion: "HTTP/1.1",
+      headerFields: ["Content-Length": String(mockModelPayload.count)]
+    )!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: mockModelPayload)
+    client?.urlProtocolDidFinishLoading(self)
+  }
+
+  override func stopLoading() {}
+}
+
 private final class DownloadProgressBox: @unchecked Sendable {
   private let lock = NSLock()
   private var items: [ModelDownloadProgress] = []
@@ -596,6 +723,217 @@ func runModelDownloadAndRedesignRegressionTests() async throws {
     String(decoding: noneStyleBody, as: UTF8.self).contains("不要输出任何日常标点符号"),
     "LLM request propagates none punctuation style"
   )
+
+  // 11. ModelDownloader auto-retry, alternate public mirror fallback, cancellation during backoff, and stale .part cleanup
+  let retrySessionConfig = URLSessionConfiguration.ephemeral
+  retrySessionConfig.protocolClasses = [RetryAndFallbackMockProtocol.self]
+
+  // 11a. Transient HTTP 503 + networkConnectionLost preserves partial cache and recovers on same mirror with Range resume
+  RetryAndFallbackMockProtocol.reset()
+  let flakyRoot = tempDir.appendingPathComponent("models-flaky", isDirectory: true)
+  let flakyArtifact = QwenModelArtifact(
+    profile: .senseVoiceSmall,
+    filename: "retry-flaky.gguf",
+    size: mockModelPayload.count,
+    sha256: mockModelSHA256,
+    variantLabel: "Q4_K",
+    huggingFaceRepo: "cstr/sensevoice-small-GGUF"
+  )
+  let flakyPartURL = ModelDownloader.partialDownloadURL(for: flakyArtifact, modelsRoot: flakyRoot)
+  try FileManager.default.createDirectory(at: flakyPartURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+  try mockModelPayload.prefix(1_500).write(to: flakyPartURL)
+  let flakyInstalled = try await ModelDownloader.downloadAndInstall(
+    artifact: flakyArtifact,
+    source: ModelDownloadSourceConfig(mirror: .hfMirror, customBaseURL: ""),
+    modelsRoot: flakyRoot,
+    configuration: retrySessionConfig,
+    maxRetries: 2,
+    retryBaseDelay: 0.01
+  )
+  try redesignExpect(FileManager.default.fileExists(atPath: flakyInstalled.modelURL.path), "Flaky download installs after retries")
+  let flakyReqs = RetryAndFallbackMockProtocol.snapshotRequests()
+  try redesignExpect(flakyReqs.count == 3, "Flaky download made 3 attempts (503 -> networkLost -> 206 resume), got \(flakyReqs.count)")
+  try redesignExpect(flakyReqs.allSatisfy { $0.host == "hf-mirror.com" }, "Flaky download stayed on primary mirror")
+  try redesignExpect(flakyReqs.allSatisfy { $0.range == "bytes=1500-" }, "Retries preserved partial cache and sent Range resume header: \(flakyReqs.map(\.range))")
+
+  // 11b. Primary .hfMirror unreachable -> exhausts retries -> falls back to .huggingFace
+  RetryAndFallbackMockProtocol.reset()
+  let fallbackFromMirrorRoot = tempDir.appendingPathComponent("models-fallback-mirror", isDirectory: true)
+  let fallbackFromMirrorArtifact = QwenModelArtifact(
+    profile: .senseVoiceSmall,
+    filename: "fallback-from-mirror.gguf",
+    size: mockModelPayload.count,
+    sha256: mockModelSHA256,
+    variantLabel: "Q4_K",
+    huggingFaceRepo: "cstr/sensevoice-small-GGUF"
+  )
+  let fallbackFromMirrorInstalled = try await ModelDownloader.downloadAndInstall(
+    artifact: fallbackFromMirrorArtifact,
+    source: ModelDownloadSourceConfig(mirror: .hfMirror, customBaseURL: ""),
+    modelsRoot: fallbackFromMirrorRoot,
+    configuration: retrySessionConfig,
+    maxRetries: 2,
+    retryBaseDelay: 0.01
+  )
+  try redesignExpect(FileManager.default.fileExists(atPath: fallbackFromMirrorInstalled.modelURL.path), "Fallback from hfMirror to huggingFace installed model")
+  let mirrorFallbackReqs = RetryAndFallbackMockProtocol.snapshotRequests()
+  try redesignExpect(
+    mirrorFallbackReqs.map(\.host) == ["hf-mirror.com", "hf-mirror.com", "hf-mirror.com", "huggingface.co"],
+    "Expected 3 attempts on hf-mirror.com then fallback to huggingface.co, got \(mirrorFallbackReqs.map(\.host))"
+  )
+
+  // 11c. Primary .huggingFace timedOut -> exhausts retries -> falls back to .hfMirror
+  RetryAndFallbackMockProtocol.reset()
+  let fallbackFromOfficialRoot = tempDir.appendingPathComponent("models-fallback-official", isDirectory: true)
+  let fallbackFromOfficialArtifact = QwenModelArtifact(
+    profile: .senseVoiceSmall,
+    filename: "fallback-from-official.gguf",
+    size: mockModelPayload.count,
+    sha256: mockModelSHA256,
+    variantLabel: "Q4_K",
+    huggingFaceRepo: "cstr/sensevoice-small-GGUF"
+  )
+  let fallbackFromOfficialInstalled = try await ModelDownloader.downloadAndInstall(
+    artifact: fallbackFromOfficialArtifact,
+    source: ModelDownloadSourceConfig(mirror: .huggingFace, customBaseURL: ""),
+    modelsRoot: fallbackFromOfficialRoot,
+    configuration: retrySessionConfig,
+    maxRetries: 2,
+    retryBaseDelay: 0.01
+  )
+  try redesignExpect(FileManager.default.fileExists(atPath: fallbackFromOfficialInstalled.modelURL.path), "Fallback from huggingFace to hfMirror installed model")
+  let officialFallbackReqs = RetryAndFallbackMockProtocol.snapshotRequests()
+  try redesignExpect(
+    officialFallbackReqs.map(\.host) == ["huggingface.co", "huggingface.co", "huggingface.co", "hf-mirror.com"],
+    "Expected 3 attempts on huggingface.co then fallback to hf-mirror.com, got \(officialFallbackReqs.map(\.host))"
+  )
+
+  // 11d. .customTeam retries transiently but NEVER falls back to public mirrors
+  RetryAndFallbackMockProtocol.reset()
+  let customRoot = tempDir.appendingPathComponent("models-custom-503", isDirectory: true)
+  let custom503Artifact = QwenModelArtifact(
+    profile: .senseVoiceSmall,
+    filename: "custom-503.gguf",
+    size: mockModelPayload.count,
+    sha256: mockModelSHA256,
+    variantLabel: "Q4_K",
+    huggingFaceRepo: "cstr/sensevoice-small-GGUF"
+  )
+  var caughtCustom503 = false
+  do {
+    _ = try await ModelDownloader.downloadAndInstall(
+      artifact: custom503Artifact,
+      source: ModelDownloadSourceConfig(mirror: .customTeam, customBaseURL: "https://models.company.internal/linea"),
+      modelsRoot: customRoot,
+      configuration: retrySessionConfig,
+      maxRetries: 2,
+      retryBaseDelay: 0.01
+    )
+  } catch ModelDownloadError.httpError(503) {
+    caughtCustom503 = true
+  }
+  try redesignExpect(caughtCustom503, "Custom team mirror surfaces HTTP 503 after exhausting retries")
+  let customReqs = RetryAndFallbackMockProtocol.snapshotRequests()
+  try redesignExpect(
+    customReqs.map(\.host) == ["models.company.internal", "models.company.internal", "models.company.internal"],
+    "Custom team mirror must never fall back to public mirrors: \(customReqs.map(\.host))"
+  )
+
+  // 11e. Non-transient HTTP 404 fails immediately without retry or mirror fallback
+  RetryAndFallbackMockProtocol.reset()
+  let strict404Artifact = QwenModelArtifact(
+    profile: .senseVoiceSmall,
+    filename: "strict-404.gguf",
+    size: mockModelPayload.count,
+    sha256: mockModelSHA256,
+    variantLabel: "Q4_K",
+    huggingFaceRepo: "cstr/sensevoice-small-GGUF"
+  )
+  var caughtStrict404 = false
+  do {
+    _ = try await ModelDownloader.downloadAndInstall(
+      artifact: strict404Artifact,
+      source: ModelDownloadSourceConfig(mirror: .hfMirror, customBaseURL: ""),
+      modelsRoot: customRoot,
+      configuration: retrySessionConfig,
+      maxRetries: 2,
+      retryBaseDelay: 0.01
+    )
+  } catch ModelDownloadError.httpError(404) {
+    caughtStrict404 = true
+  }
+  try redesignExpect(caughtStrict404, "HTTP 404 fails without retrying")
+  try redesignExpect(RetryAndFallbackMockProtocol.snapshotRequests().count == 1, "HTTP 404 must make exactly 1 request")
+
+  // 11f. Cancellation during exponential backoff exits promptly
+  RetryAndFallbackMockProtocol.reset()
+  let backoffArtifact = QwenModelArtifact(
+    profile: .senseVoiceSmall,
+    filename: "backoff-cancel.gguf",
+    size: mockModelPayload.count,
+    sha256: mockModelSHA256,
+    variantLabel: "Q4_K",
+    huggingFaceRepo: "cstr/sensevoice-small-GGUF"
+  )
+  let backoffStart = ProcessInfo.processInfo.systemUptime
+  let backoffTask = Task {
+    try await ModelDownloader.downloadAndInstall(
+      artifact: backoffArtifact,
+      source: ModelDownloadSourceConfig(mirror: .hfMirror, customBaseURL: ""),
+      modelsRoot: customRoot,
+      configuration: retrySessionConfig,
+      maxRetries: 2,
+      retryBaseDelay: 5.0
+    )
+  }
+  try await Task.sleep(nanoseconds: 120_000_000)
+  backoffTask.cancel()
+  var caughtBackoffCancel = false
+  do {
+    _ = try await backoffTask.value
+  } catch is CancellationError {
+    caughtBackoffCancel = true
+  }
+  let backoffElapsed = ProcessInfo.processInfo.systemUptime - backoffStart
+  try redesignExpect(caughtBackoffCancel && backoffElapsed < 1.5, "Cancellation during backoff exits promptly (\(backoffElapsed)s)")
+
+  // 11g. Stale .part cleanup removes only regular .part files older than threshold, preserves fresh/non-part/symlink targets, and runs on downloadAndInstall
+  let staleRoot = tempDir.appendingPathComponent("models-stale-cleanup", isDirectory: true)
+  let staleDownloads = staleRoot.appendingPathComponent(".downloads", isDirectory: true)
+  try FileManager.default.createDirectory(at: staleDownloads, withIntermediateDirectories: true)
+  let refNow = Date(timeIntervalSince1970: 1_900_000_000)
+  let stalePart = staleDownloads.appendingPathComponent("old-stale.part")
+  let freshPart = staleDownloads.appendingPathComponent("recent-active.part")
+  let nonPartFile = staleDownloads.appendingPathComponent("keep-me.gguf")
+  let symlinkTarget = tempDir.appendingPathComponent("protected-target.txt")
+  let symlinkPart = staleDownloads.appendingPathComponent("symlink.part")
+  try Data("old".utf8).write(to: stalePart)
+  try Data("fresh".utf8).write(to: freshPart)
+  try Data("keep".utf8).write(to: nonPartFile)
+  try Data("do-not-delete".utf8).write(to: symlinkTarget)
+  try FileManager.default.createSymbolicLink(at: symlinkPart, withDestinationURL: symlinkTarget)
+  try FileManager.default.setAttributes([.modificationDate: refNow.addingTimeInterval(-8 * 86_400)], ofItemAtPath: stalePart.path)
+  try FileManager.default.setAttributes([.modificationDate: refNow.addingTimeInterval(-2 * 86_400)], ofItemAtPath: freshPart.path)
+  try FileManager.default.setAttributes([.modificationDate: refNow.addingTimeInterval(-30 * 86_400)], ofItemAtPath: nonPartFile.path)
+
+  let removedStale = ModelDownloader.cleanupStalePartialDownloads(in: staleRoot, olderThan: 7 * 86_400, now: refNow)
+  try redesignExpect(removedStale == 1, "cleanupStalePartialDownloads removed exactly 1 stale .part file, got \(removedStale)")
+  try redesignExpect(!FileManager.default.fileExists(atPath: stalePart.path), "8-day-old .part deleted")
+  try redesignExpect(FileManager.default.fileExists(atPath: freshPart.path), "2-day-old .part preserved")
+  try redesignExpect(FileManager.default.fileExists(atPath: nonPartFile.path), "30-day-old non-.part file preserved")
+  try redesignExpect(FileManager.default.fileExists(atPath: symlinkTarget.path), "Symlink target preserved")
+
+  // Best-effort cleanup at start of downloadAndInstall removes >7-day orphan .part files automatically
+  let autoOrphanPart = staleDownloads.appendingPathComponent("orphan-auto.part")
+  try Data("orphan".utf8).write(to: autoOrphanPart)
+  try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-9 * 86_400)], ofItemAtPath: autoOrphanPart.path)
+  _ = try await ModelDownloader.downloadAndInstall(
+    artifact: testArtifact,
+    source: ModelDownloadSourceConfig(mirror: .hfMirror, customBaseURL: ""),
+    modelsRoot: staleRoot,
+    configuration: sessionConfig
+  )
+  try redesignExpect(!FileManager.default.fileExists(atPath: autoOrphanPart.path), "downloadAndInstall auto-cleaned >7-day orphan .part file")
 
   print("PASS: multi-engine ASR, model downloader & mirrors, quick phrases, vocab CRUD, and custom system prompts")
 }

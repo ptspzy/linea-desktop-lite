@@ -689,13 +689,13 @@ private final class CompiledVocabularyIndex: Sendable {
       }
     }
 
+    // Process entries strictly in priority order (highest priority first) so higher-priority
+    // canonical names and aliases are protected from lower-priority alias overrides.
     for entry in normalizedEntries {
+      addExactTerm(entry.canonical, canonical: entry.canonical)
       for alias in entry.aliases {
         addExactTerm(alias, canonical: entry.canonical)
       }
-    }
-    for entry in normalizedEntries {
-      addExactTerm(entry.canonical, canonical: entry.canonical)
     }
 
     var rootASCII = Array(repeating: Int32(-1), count: 128)

@@ -786,6 +786,217 @@ func runDynamicAndLLMRegressionTests() async throws {
   dynamicExpect(!shouldBypassLLMPolish(transcript: "今天下午主要做三件事：先把接口修好，再补上单元测试，最后把文档更新一下", strategy: .oralPolish), "implicit list cue triggers LLM polish")
   dynamicExpect(!shouldBypassLLMPolish(transcript: "明天下午三点，不对，改成后天上午十点开会吧", strategy: .oralPolish), "self-correction still runs LLM")
 
+  // P1 Engine Safety Regressions:
+  // A. Secret redaction in DynamicContext & LLMPostProcessor requests
+  // Construct synthetic secret fixtures dynamically so git push-protection scanners never flag test literals.
+  let secretOpenAI = ["sk", "proj", "AbCdEf1234567890XyZ987654"].joined(separator: "-")
+  let secretStripe = ["sk", "live", "51AbCdEfGhIjKlMnOpQrStUv"].joined(separator: "_")
+  let secretGitHub = ["ghp", "1234567890abcdef1234567890abcdef1234"].joined(separator: "_")
+  let secretAWS = ["AKIA", "IOSFODNN7EXAMPLE"].joined()
+  let secretGoogle = ["AIza", "SyDaGmWKa4JsXZ-HjGw7ISLn_3namBGqeQe"].joined()
+  let secretSlack = ["xoxb", "123456789012", "123456789012", "aBcDeFgHiJkLmNoPqRsTuVwX"].joined(separator: "-")
+  let secretJWT = ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"].joined(separator: ".")
+  let secretBearer = "opaqueTokenValue_987654321"
+  let secretPassword = "MySecretPass!99"
+  let secretQuotedPass = "quoted secret pass 42"
+  let rawSecretLine = """
+    OrderGateway task-runner-service-controller OPENAI=\(secretOpenAI) STRIPE=\(secretStripe) \
+    GH=\(secretGitHub) AWS=\(secretAWS) GCP=\(secretGoogle) SLACK=\(secretSlack) \
+    JWT=\(secretJWT) Authorization: Bearer \(secretBearer) \
+    https://api.example.com/auth?user=alice&password=\(secretPassword)&next=home \
+    db_password="\(secretQuotedPass)"
+    """
+  let redacted = redactedSensitiveContext(rawSecretLine)
+  for leaked in [secretOpenAI, secretStripe, secretGitHub, secretAWS, secretGoogle, secretSlack, secretJWT, secretBearer, secretPassword, secretQuotedPass] {
+    dynamicExpect(!redacted.contains(leaked), "redactedSensitiveContext must strip secret '\(leaked)': \(redacted)")
+  }
+  dynamicExpect(redacted.contains("OrderGateway"), "redactedSensitiveContext preserves normal identifiers")
+  dynamicExpect(redacted.contains("task-runner-service-controller"), "redactedSensitiveContext must not falsely redact ordinary 'sk-' substring in 'task-'")
+  dynamicExpect(redacted.contains("user=alice") && redacted.contains("next=home"), "redactedSensitiveContext preserves non-secret query params")
+  dynamicExpect(redactedSensitiveContext(redacted) == redacted, "redactedSensitiveContext is idempotent")
+
+  let secretIdentifiers = extractContextIdentifiers(from: rawSecretLine, maxCount: 20)
+  dynamicExpect(secretIdentifiers.contains("OrderGateway"), "identifier extraction keeps OrderGateway alongside secrets")
+  for leaked in [secretOpenAI, secretStripe, secretGitHub, secretAWS, secretGoogle, secretSlack, secretJWT, secretBearer, secretPassword, "REDACTED"] {
+    dynamicExpect(!secretIdentifiers.contains(where: { $0.contains(leaked) }), "extracted identifiers must never include secret/REDACTED '\(leaked)': \(secretIdentifiers)")
+  }
+
+  let secretContext = CapturedContextSnapshot(
+    appName: "Cursor",
+    windowTitle: "OrderGateway — \(secretOpenAI) — \(secretAWS)",
+    surroundingText: String(repeating: "a", count: 80) + " Bearer \(secretBearer) password=\(secretPassword) \(secretGitHub) \(secretJWT) \(secretGoogle) \(secretSlack) FluxEngineX"
+  )
+  let secretHotwords = selectDynamicRecognitionHotwords(
+    context: secretContext,
+    recentTerms: [],
+    branchHotwords: [],
+    personalEntries: [],
+    workspaceEntries: [],
+    techLexiconEntries: defaultTechLexicon,
+    maxCount: 20
+  )
+  let secretGlossary = selectLLMGlossary(
+    transcript: "检查 OrderGateway 和 FluxEngineX 配置",
+    context: secretContext,
+    recentTerms: [],
+    branchHotwords: [],
+    personalEntries: [],
+    workspaceEntries: [],
+    techLexiconEntries: defaultTechLexicon
+  )
+  for collection in [secretHotwords, secretGlossary] {
+    for leaked in [secretOpenAI, secretGitHub, secretAWS, secretGoogle, secretSlack, secretJWT, secretBearer, secretPassword, "REDACTED"] {
+      dynamicExpect(!collection.contains(where: { $0.contains(leaked) }), "hotwords/glossary must never leak '\(leaked)': \(collection)")
+    }
+  }
+
+  let openAIRequestString = String(
+    decoding: try buildLLMCorrectionRequestBody(
+      transcript: "检查一下接口为什么超时然后发到群里",
+      context: secretContext,
+      glossary: secretGlossary,
+      config: polishConfig
+    ),
+    as: UTF8.self
+  )
+  let ollamaRequestString = String(
+    decoding: try buildOllamaNativeChatRequestBody(
+      transcript: "检查一下接口为什么超时然后发到群里",
+      context: secretContext,
+      glossary: secretGlossary,
+      config: polishConfig
+    ),
+    as: UTF8.self
+  )
+  for bodyStr in [openAIRequestString, ollamaRequestString] {
+    for leaked in [secretOpenAI, secretGitHub, secretAWS, secretGoogle, secretSlack, secretJWT, secretBearer, secretPassword] {
+      dynamicExpect(!bodyStr.contains(leaked), "LLM request body must never leak secret '\(leaked)'")
+    }
+    dynamicExpect(bodyStr.contains("OrderGateway") && bodyStr.contains("FluxEngineX"), "LLM request preserves redacted non-secret context")
+  }
+
+  // B. Voice-to-Edit <think> stripping, stray markdown fence stripping, and tightened intent detection
+  let thinkFenceConfig = LLMCorrectionConfig(
+    enabled: true, baseURL: "https://llm.example.test/voice-edit-think-fence/v1", model: "qwen3:1.7b", timeoutSeconds: 4.0, sendWindowContext: true, mode: .appAdaptive
+  )
+  let thinkFenceEdited = await editSelectedTextWithLLM(
+    selectedText: "func greet() { print(\"Hello\") }",
+    instruction: "把这段代码精简一下",
+    context: .empty,
+    config: thinkFenceConfig,
+    apiKey: "",
+    sessionConfiguration: mockSessionConfig
+  )
+  dynamicExpect(
+    thinkFenceEdited.applied && thinkFenceEdited.text == "func greet() { print(\"Hi\") }",
+    "Voice-to-Edit strips <think> and stray outer markdown fence when selection was not fenced: \(thinkFenceEdited)"
+  )
+
+  let fencedSelectionEdited = await editSelectedTextWithLLM(
+    selectedText: "```swift\nfunc greet() { print(\"Hello\") }\n```",
+    instruction: "把这段代码精简一下",
+    context: .empty,
+    config: thinkFenceConfig,
+    apiKey: "",
+    sessionConfiguration: mockSessionConfig
+  )
+  dynamicExpect(
+    fencedSelectionEdited.applied && fencedSelectionEdited.text.hasPrefix("```swift") && fencedSelectionEdited.text.hasSuffix("```"),
+    "Voice-to-Edit preserves markdown fence when selected text was already fenced: \(fencedSelectionEdited)"
+  )
+
+  let jsonThinkFenceConfig = LLMCorrectionConfig(
+    enabled: true, baseURL: "https://llm.example.test/voice-edit-json-think-fence/v1", model: "qwen3:1.7b", timeoutSeconds: 4.0, sendWindowContext: true, mode: .appAdaptive
+  )
+  let jsonThinkFenceEdited = await editSelectedTextWithLLM(
+    selectedText: "旧摘要内容",
+    instruction: "润色一下",
+    context: CapturedContextSnapshot(appName: "Terminal", windowTitle: "zsh", surroundingText: nil),
+    config: jsonThinkFenceConfig,
+    apiKey: "",
+    sessionConfiguration: mockSessionConfig
+  )
+  dynamicExpect(
+    jsonThinkFenceEdited.applied && jsonThinkFenceEdited.text == "Updated summary text.",
+    "Voice-to-Edit strips JSON-nested <think> and stray fence even under single-line Terminal constraint: \(jsonThinkFenceEdited)"
+  )
+
+  let unclosedVoiceEditConfig = LLMCorrectionConfig(
+    enabled: true, baseURL: "https://llm.example.test/voice-edit-unclosed-think/v1", model: "qwen3:1.7b", timeoutSeconds: 4.0, sendWindowContext: true, mode: .appAdaptive
+  )
+  let unclosedVoiceEdit = await editSelectedTextWithLLM(
+    selectedText: "原始内容",
+    instruction: "润色一下",
+    context: .empty,
+    config: unclosedVoiceEditConfig,
+    apiKey: "",
+    sessionConfiguration: mockSessionConfig
+  )
+  dynamicExpect(!unclosedVoiceEdit.applied, "Voice-to-Edit rejects unclosed <think> block: \(unclosedVoiceEdit)")
+
+  // Intent tightening: ordinary utterances with unrelated explicit objects must NOT overwrite selected text
+  for unrelatedUtterance in [
+    "翻译一下明天的会议日程",
+    "总结一下今天的工作",
+    "帮我总结一下本周的项目进展",
+    "润色一下明天的周报",
+    "整理一下今天的待办事项",
+    "改写一下登录模块的说明",
+    "精简一下昨天的会议纪要",
+    "Summarize today's meeting notes",
+    "Translate tomorrow's agenda into English",
+    "Rewrite the quarterly roadmap",
+    "Polish my email to the client",
+  ] {
+    dynamicExpect(
+      !isVoiceEditIntent(instruction: unrelatedUtterance, selectedText: "important selected code"),
+      "Unrelated explicit noun object must not trigger Voice-to-Edit: \(unrelatedUtterance)"
+    )
+  }
+  for validCommand in [
+    "翻译一下",
+    "总结一下",
+    "帮我总结一下",
+    "润色一下，正式一点",
+    "翻译一下这段话",
+    "总结一下上面那段内容",
+    "翻译一下上面的内容",
+    "把选中的总结一下",
+    "Translate to English",
+    "Polish this paragraph",
+    "Please summarize",
+  ] {
+    dynamicExpect(
+      isVoiceEditIntent(instruction: validCommand, selectedText: "important selected code"),
+      "Valid Voice-to-Edit command must still trigger: \(validCommand)"
+    )
+  }
+
+  // C. Personal vocabulary canonical priority over lower-priority built-in tech lexicon aliases
+  let personalOverridesBuiltin = defaultTechLexicon + [
+    WorkspaceVocabularyEntry(canonical: "Postgres"),
+    WorkspaceVocabularyEntry(canonical: "NodeJS"),
+    WorkspaceVocabularyEntry(canonical: "K8S"),
+  ]
+  dynamicExpect(
+    applyWorkspaceVocabulary(to: "我们在用 Postgres、postgres、NodeJS 和 K8S 部署", entries: personalOverridesBuiltin)
+      == "我们在用 Postgres、Postgres、NodeJS 和 K8S 部署",
+    "Personal canonical terms must not be overwritten by lower-priority built-in aliases"
+  )
+  dynamicExpect(
+    applyWorkspaceVocabulary(to: "同时兼容 PostgreSQL 和 Post gres 以及 Node JS", entries: personalOverridesBuiltin)
+      == "同时兼容 PostgreSQL 和 PostgreSQL 以及 Node.js",
+    "Unclaimed built-in canonicals and aliases continue to normalize normally"
+  )
+  let fallbackPriorityEntries = [
+    WorkspaceVocabularyEntry(canonical: "CoffeeShop", aliases: ["Café"]),
+    WorkspaceVocabularyEntry(canonical: "Café"),
+  ]
+  dynamicExpect(
+    applyWorkspaceVocabulary(to: "Meet at Café", entries: fallbackPriorityEntries) == "Meet at Café",
+    "Higher-priority non-ASCII fallback canonical protected from lower-priority alias"
+  )
+
   print("PASS: dynamic context, tech lexicon, directory discovery, and LLM post-processor regressions")
 }
 
@@ -824,6 +1035,15 @@ private final class LLMMockProtocol: URLProtocol, @unchecked Sendable {
     case "/badjson/v1/chat/completions":
       status = 200
       payload = Data(#"{"ok":true}"#.utf8)
+    case "/voice-edit-think-fence/v1/chat/completions":
+      status = 200
+      payload = Data(#"{"choices":[{"message":{"content":"<think>Let me rewrite cleanly</think>\n```swift\nfunc greet() { print(\"Hi\") }\n```"}}]}"#.utf8)
+    case "/voice-edit-json-think-fence/v1/chat/completions":
+      status = 200
+      payload = Data(#"{"choices":[{"message":{"content":"{\"result\": \"<think>internal</think>\\n```markdown\\nUpdated summary text.\\n```\"}"}}]}"#.utf8)
+    case "/voice-edit-unclosed-think/v1/chat/completions":
+      status = 200
+      payload = Data(#"{"choices":[{"message":{"content":"{\"result\": \"<think>incomplete thought\"}"}}]}"#.utf8)
     default:
       status = 404
       payload = Data()

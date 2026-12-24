@@ -15,6 +15,15 @@ struct VoiceInputPageView: View {
           guidedOnboardingSection(theme: theme)
         } else {
           captureStage(theme: theme)
+          if !viewModel.inputMonitoringAuthorized {
+            LineaStatusNotice(
+              tone: .warning,
+              message: "未授权「输入监控」，全局快捷键或组合键防误触可能无法生效；更新重签后若已勾选仍无效，请先点「−」移除再点「+」重新添加"
+            ) {
+              Button("开启输入监控") { viewModel.onFixInputMonitoring?() }
+                .buttonStyle(LineaQuietButtonStyle(compact: true))
+            }
+          }
         }
 
         if let audioNotice = viewModel.audioRouteNotice {
@@ -78,12 +87,12 @@ struct VoiceInputPageView: View {
 
         onboardingStepRow(
           index: 2,
-          done: step2Done,
-          title: step2Done ? "麦克风与辅助功能已授权" : "授权麦克风与辅助功能",
-          caption: "仅用于本地收音与自动上屏到当前光标，录音不离开本机",
+          done: step2Done && viewModel.inputMonitoringAuthorized,
+          title: step2Title,
+          caption: step2Caption,
           theme: theme
         ) {
-          if !step2Done {
+          if !step2Done || !viewModel.inputMonitoringAuthorized {
             HStack(spacing: 8) {
               if !viewModel.microphoneAuthorized {
                 Button("授权麦克风") { viewModel.onFixMicrophone?() }
@@ -92,6 +101,10 @@ struct VoiceInputPageView: View {
               if !viewModel.accessibilityAuthorized {
                 Button("开启辅助功能") { viewModel.onFixAccessibility?() }
                   .buttonStyle(LineaInkButtonStyle(compact: true))
+              }
+              if !viewModel.inputMonitoringAuthorized {
+                Button("输入监控") { viewModel.onFixInputMonitoring?() }
+                  .buttonStyle(LineaQuietButtonStyle(compact: true))
               }
             }
           }
@@ -114,6 +127,29 @@ struct VoiceInputPageView: View {
         }
       }
     }
+  }
+
+  private var step2Title: String {
+    if viewModel.microphoneAuthorized && viewModel.accessibilityAuthorized && viewModel.inputMonitoringAuthorized {
+      return "系统权限已就绪"
+    }
+    if viewModel.microphoneAuthorized && viewModel.accessibilityAuthorized {
+      return "建议补齐「输入监控」权限"
+    }
+    return "授权麦克风与辅助功能"
+  }
+
+  private var step2Caption: String {
+    if !viewModel.accessibilityAuthorized && !viewModel.inputMonitoringAuthorized {
+      return "更新重签后若辅助功能已勾选但仍未生效，请先点「−」移除再点「+」重新添加；全局快捷键还需允许「输入监控」"
+    }
+    if !viewModel.accessibilityAuthorized {
+      return "更新重签后若辅助功能已勾选但仍未生效，请先点「−」移除再点「+」重新添加"
+    }
+    if !viewModel.inputMonitoringAuthorized {
+      return "全局快捷键与组合键防误触需「输入监控」权限；若已勾选仍无效，请先点「−」移除再点「+」重新添加"
+    }
+    return "仅用于本地收音与自动上屏到当前光标，录音不离开本机"
   }
 
   @ViewBuilder
@@ -172,7 +208,7 @@ struct VoiceInputPageView: View {
         Text(caption)
           .font(.system(size: 11.5))
           .foregroundColor(theme.muted)
-          .lineLimit(2)
+          .lineLimit(3)
       }
 
       Spacer(minLength: 12)
@@ -246,6 +282,9 @@ struct VoiceInputPageView: View {
 
   private var stageStatsSummary: String {
     let privacy = viewModel.isStrictlyLocal ? "本地离线" : "本地识别 + 远端润色"
+    if viewModel.historyRetention == .never {
+      return "无痕模式（不保存历史） · \(privacy)"
+    }
     return "今日 \(viewModel.todayCount) 条（\(HistoryFormatters.number(viewModel.todayCharacters)) 字） · 连续活跃 \(viewModel.activeStreakDays) 天 · \(privacy)"
   }
 
@@ -673,16 +712,17 @@ struct HistoryPageView: View {
   @State private var subTab: HistorySubTab = .overview
   @State private var searchQuery: String = ""
   @State private var selectedEntryID: String? = nil
+  @State private var cachedFilteredEntries: [HistoryEntry] = []
 
-  private var filtered: [HistoryEntry] {
-    filteredHistoryEntries(viewModel.historyEntries, query: searchQuery)
+  private func refreshFilteredEntries() {
+    cachedFilteredEntries = filteredHistoryEntries(viewModel.historyEntries, query: searchQuery)
   }
 
-  private var selectedEntry: HistoryEntry? {
-    if let selectedEntryID, let match = filtered.first(where: { $0.id == selectedEntryID }) {
+  private func resolvedSelectedEntry(in entries: [HistoryEntry]) -> HistoryEntry? {
+    if let selectedEntryID, let match = entries.first(where: { $0.id == selectedEntryID }) {
       return match
     }
-    return filtered.first
+    return entries.first
   }
 
   var body: some View {
@@ -708,6 +748,9 @@ struct HistoryPageView: View {
         historySplitTab(theme: theme)
       }
     }
+    .onAppear { refreshFilteredEntries() }
+    .onChange(of: searchQuery) { _ in refreshFilteredEntries() }
+    .onChange(of: viewModel.historyEntries) { _ in refreshFilteredEntries() }
   }
 
   // MARK: Overview Tab (Flat Editorial Hairline Grid — insights-current.png)
@@ -715,6 +758,17 @@ struct HistoryPageView: View {
   private func overviewTab(theme: LineaTheme) -> some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 0) {
+        if viewModel.historyRetention == .never {
+          LineaStatusNotice(
+            tone: .info,
+            message: "当前为无痕模式，不保存听写历史与活跃统计"
+          ) {
+            Button("恢复保存") { viewModel.onSetHistoryRetention?(.keep500) }
+              .buttonStyle(LineaQuietButtonStyle(compact: true))
+          }
+          .padding(.bottom, 20)
+        }
+
         HStack(alignment: .top, spacing: 0) {
           // Left Column (~58%): Hero Character Metric & Saved Time
           VStack(alignment: .leading, spacing: 0) {
@@ -900,7 +954,11 @@ struct HistoryPageView: View {
   // MARK: Full History Master-Detail Tab
 
   private func historySplitTab(theme: LineaTheme) -> some View {
-    HStack(spacing: 0) {
+    let entries = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      ? viewModel.historyEntries
+      : cachedFilteredEntries
+    let currentSelected = resolvedSelectedEntry(in: entries)
+    return HStack(spacing: 0) {
       // Left Master List (inset selection pills — zero safe-area bleed)
       VStack(spacing: 0) {
         HStack(spacing: 8) {
@@ -925,18 +983,22 @@ struct HistoryPageView: View {
 
         HairlineDivider()
 
-        if filtered.isEmpty {
-          Text(searchQuery.isEmpty ? "暂无听写历史" : "无匹配记录")
+        if entries.isEmpty {
+          Text(
+            viewModel.historyRetention == .never
+              ? "无痕模式已开启，不保存历史记录"
+              : (searchQuery.isEmpty ? "暂无听写历史" : "无匹配记录")
+          )
             .font(.system(size: 12.5))
             .foregroundColor(theme.muted)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
           ScrollView {
             LazyVStack(spacing: 2) {
-              ForEach(filtered, id: \.id) { entry in
+              ForEach(entries, id: \.id) { entry in
                 HistoryMasterRow(
                   entry: entry,
-                  isSelected: selectedEntry?.id == entry.id,
+                  isSelected: currentSelected?.id == entry.id,
                   theme: theme
                 ) {
                   selectedEntryID = entry.id
@@ -956,7 +1018,7 @@ struct HistoryPageView: View {
 
       // Right Detail Reader
       VStack(alignment: .leading, spacing: 16) {
-        if let entry = selectedEntry {
+        if let entry = currentSelected {
           HStack(alignment: .center, spacing: 8) {
             VStack(alignment: .leading, spacing: 3) {
               Text(HistoryFormatters.date(entry.createdAt))

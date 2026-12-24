@@ -9,9 +9,7 @@ import json
 import os
 import pathlib
 import re
-import subprocess
 import sys
-import tempfile
 import urllib.parse
 
 
@@ -31,55 +29,138 @@ def canonical_signing_payload(manifest):
     ]).encode("utf-8")
 
 
-def sign_ed25519(payload, key_path=None, key_base64=None):
-    # Supports either a PKCS8/PEM Ed25519 private key file (via openssl pkeyutl)
-    # or a raw 32-byte base64 seed wrapped into PKCS8 DER automatically.
-    temp_files = []
-    try:
-        payload_fd, payload_path = tempfile.mkstemp(prefix="linea-manifest-payload-")
-        temp_files.append(payload_path)
-        with os.fdopen(payload_fd, "wb") as handle:
-            handle.write(payload)
+# Pure-Python RFC 8032 Ed25519 signing (stdlib only — zero OpenSSL / LibreSSL dependency).
+_ED25519_P = (1 << 255) - 19
+_ED25519_L = (1 << 252) + 27742317777372353535851937790883648493
+_ED25519_D = (-121665 * pow(121666, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
+_ED25519_2D = (2 * _ED25519_D) % _ED25519_P
+_ED25519_I = pow(2, (_ED25519_P - 1) // 4, _ED25519_P)
 
-        if key_path:
-            effective_key_path = key_path
-            key_form = []
-        else:
-            raw_seed = base64.b64decode(key_base64.strip())
-            if len(raw_seed) != 32:
-                fail("LINEA_UPDATE_SIGNING_KEY_BASE64 must decode to a 32-byte Ed25519 private seed.")
-            # RFC 8410 PKCS#8 DER prefix for a 32-byte Ed25519 private key seed.
-            pkcs8_der = bytes.fromhex("302e020100300506032b657004220420") + raw_seed
-            key_fd, effective_key_path = tempfile.mkstemp(prefix="linea-ed25519-key-")
-            temp_files.append(effective_key_path)
-            os.chmod(effective_key_path, 0o600)
-            with os.fdopen(key_fd, "wb") as handle:
-                handle.write(pkcs8_der)
-            key_form = ["-keyform", "DER"]
 
-        sig_fd, sig_path = tempfile.mkstemp(prefix="linea-manifest-sig-")
-        os.close(sig_fd)
-        temp_files.append(sig_path)
+def _ed25519_recover_x(y):
+    y2 = (y * y) % _ED25519_P
+    u = (y2 - 1) % _ED25519_P
+    v = (_ED25519_D * y2 + 1) % _ED25519_P
+    x2 = (u * pow(v, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
+    x = pow(x2, (_ED25519_P + 3) // 8, _ED25519_P)
+    if (x * x - x2) % _ED25519_P != 0:
+        x = (x * _ED25519_I) % _ED25519_P
+    if x % 2 != 0:
+        x = _ED25519_P - x
+    return x
 
-        proc = subprocess.run(
-            ["openssl", "pkeyutl", "-sign", "-inkey", effective_key_path, *key_form,
-             "-rawin", "-in", payload_path, "-out", sig_path],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode != 0:
-            fail(f"Ed25519 manifest signing failed: {proc.stderr.strip() or proc.stdout.strip()}")
-        sig_bytes = pathlib.Path(sig_path).read_bytes()
-        if len(sig_bytes) != 64:
-            fail(f"Unexpected Ed25519 signature length: {len(sig_bytes)}")
-        return base64.b64encode(sig_bytes).decode("ascii")
-    finally:
-        for temp in temp_files:
+
+_ED25519_BY = (4 * pow(5, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
+_ED25519_BX = _ed25519_recover_x(_ED25519_BY)
+_ED25519_B = (_ED25519_BX, _ED25519_BY, 1, (_ED25519_BX * _ED25519_BY) % _ED25519_P)
+_ED25519_NEUTRAL = (0, 1, 1, 0)
+
+
+def _ed25519_point_add(p1, p2):
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % _ED25519_P
+    b = ((y1 + x1) * (y2 + x2)) % _ED25519_P
+    c = (t1 * _ED25519_2D * t2) % _ED25519_P
+    d = (z1 * 2 * z2) % _ED25519_P
+    e = b - a
+    f = d - c
+    g = d + c
+    h = b + a
+    return (
+        (e * f) % _ED25519_P,
+        (g * h) % _ED25519_P,
+        (f * g) % _ED25519_P,
+        (e * h) % _ED25519_P,
+    )
+
+
+def _ed25519_scalar_mul(scalar, point):
+    acc = _ED25519_NEUTRAL
+    base = point
+    while scalar > 0:
+        if scalar & 1:
+            acc = _ed25519_point_add(acc, base)
+        base = _ed25519_point_add(base, base)
+        scalar >>= 1
+    return acc
+
+
+def _ed25519_point_encode(point):
+    x, y, z, _ = point
+    z_inv = pow(z, _ED25519_P - 2, _ED25519_P)
+    x = (x * z_inv) % _ED25519_P
+    y = (y * z_inv) % _ED25519_P
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+
+def load_ed25519_seed(key_path=None, key_base64=None):
+    if key_path:
+        try:
+            raw = pathlib.Path(key_path).read_bytes()
+        except OSError as exc:
+            fail(f"Failed to read Ed25519 signing key file: {exc}")
+        if b"-----BEGIN " in raw:
+            if b"-----BEGIN ENCRYPTED PRIVATE KEY-----" in raw:
+                fail("Encrypted Ed25519 private keys are not supported; provide an unencrypted PKCS#8 PEM/DER key.")
+            match = re.search(
+                rb"-----BEGIN PRIVATE KEY-----\s*([A-Za-z0-9+/=\s]+?)\s*-----END PRIVATE KEY-----",
+                raw,
+            )
+            if not match:
+                fail("LINEA_UPDATE_SIGNING_KEY_FILE must contain a PKCS#8 PRIVATE KEY PEM block or PKCS#8 DER.")
             try:
-                os.unlink(temp)
-            except OSError:
-                pass
+                der = base64.b64decode(re.sub(rb"\s+", b"", match.group(1)), validate=True)
+            except (ValueError, TypeError):
+                fail("LINEA_UPDATE_SIGNING_KEY_FILE contains invalid base64 PEM data.")
+        else:
+            der = raw
+
+        # RFC 8410 PKCS#8 v1 Ed25519 DER (48 bytes):
+        # 30 2e 02 01 00 30 05 06 03 2b 65 70 04 22 04 20 <32-byte seed>
+        oid_and_octet = bytes.fromhex("300506032b657004220420")
+        if len(der) == 48 and der.startswith(bytes.fromhex("302e020100") + oid_and_octet):
+            return der[-32:]
+        # Also support RFC 8410 PKCS#8 v2 (OneAsymmetricKey with optional trailing publicKey).
+        marker = der.find(oid_and_octet)
+        if der.startswith(b"\x30") and marker != -1:
+            seed_start = marker + len(oid_and_octet)
+            seed_end = seed_start + 32
+            if seed_end <= len(der):
+                return der[seed_start:seed_end]
+        fail("LINEA_UPDATE_SIGNING_KEY_FILE must be an unencrypted PKCS#8 Ed25519 PEM or DER key.")
+
+    try:
+        cleaned = re.sub(r"\s+", "", key_base64 or "")
+        raw_seed = base64.b64decode(cleaned, validate=True)
+    except (ValueError, TypeError):
+        fail("LINEA_UPDATE_SIGNING_KEY_BASE64 is not valid base64.")
+    if len(raw_seed) != 32:
+        fail("LINEA_UPDATE_SIGNING_KEY_BASE64 must decode to a 32-byte Ed25519 private seed.")
+    return raw_seed
+
+
+def sign_ed25519(payload, key_path=None, key_base64=None):
+    seed = load_ed25519_seed(key_path=key_path, key_base64=key_base64)
+    digest = hashlib.sha512(seed).digest()
+    scalar_bytes = bytearray(digest[:32])
+    scalar_bytes[0] &= 248
+    scalar_bytes[31] &= 127
+    scalar_bytes[31] |= 64
+    scalar = int.from_bytes(scalar_bytes, "little")
+    prefix = digest[32:]
+
+    public_key = _ed25519_point_encode(_ed25519_scalar_mul(scalar, _ED25519_B))
+    nonce = int.from_bytes(hashlib.sha512(prefix + payload).digest(), "little") % _ED25519_L
+    r_encoded = _ed25519_point_encode(_ed25519_scalar_mul(nonce, _ED25519_B))
+    challenge = int.from_bytes(
+        hashlib.sha512(r_encoded + public_key + payload).digest(), "little"
+    ) % _ED25519_L
+    s_value = (nonce + challenge * scalar) % _ED25519_L
+    sig_bytes = r_encoded + s_value.to_bytes(32, "little")
+    if len(sig_bytes) != 64:
+        fail(f"Unexpected Ed25519 signature length: {len(sig_bytes)}")
+    return base64.b64encode(sig_bytes).decode("ascii")
 
 
 if len(sys.argv) not in (4, 5):

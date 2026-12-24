@@ -148,8 +148,45 @@ enum ModelDownloadError: LocalizedError, Equatable {
   }
 }
 
+let defaultModelCacheRootURL = defaultQwenModelsRootURL
+
 enum ModelDownloader {
   private static let maxRedirects = 8
+
+  static func alternatePublicMirror(for mirror: ModelDownloadMirror) -> ModelDownloadMirror? {
+    switch mirror {
+    case .hfMirror: .huggingFace
+    case .huggingFace: .hfMirror
+    case .customTeam: nil
+    }
+  }
+
+  static func isTransientDownloadError(_ error: Error) -> Bool {
+    if error is CancellationError {
+      return false
+    }
+    if let urlError = error as? URLError {
+      switch urlError.code {
+      case .timedOut,
+           .networkConnectionLost,
+           .cannotConnectToHost,
+           .cannotFindHost,
+           .dnsLookupFailed,
+           .notConnectedToInternet,
+           .resourceUnavailable:
+        return true
+      default:
+        return false
+      }
+    }
+    if let downloadError = error as? ModelDownloadError {
+      if case .httpError(let statusCode) = downloadError {
+        return statusCode == 408 || statusCode == 429 || (500...599).contains(statusCode)
+      }
+      return false
+    }
+    return false
+  }
 
   static func isPrivateOrLocalHost(_ host: String) -> Bool {
     let lower = host.lowercased()
@@ -262,6 +299,46 @@ enum ModelDownloader {
     try? FileManager.default.removeItem(at: url)
   }
 
+  @discardableResult
+  static func cleanupStalePartialDownloads(
+    in cacheRoot: URL = defaultModelCacheRootURL,
+    olderThan maxAge: TimeInterval = 7 * 86_400,
+    now: Date = Date()
+  ) -> Int {
+    let fm = FileManager.default
+    let resolvedRoot = cacheRoot.resolvingSymlinksInPath().standardizedFileURL
+    var candidateDirs: [URL] = [resolvedRoot]
+    if resolvedRoot.lastPathComponent != ".downloads" {
+      candidateDirs.append(resolvedRoot.appendingPathComponent(".downloads", isDirectory: true))
+    }
+    var removedCount = 0
+    for dir in candidateDirs {
+      guard let items = try? fm.contentsOfDirectory(
+        at: dir,
+        includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey],
+        options: []
+      ) else {
+        continue
+      }
+      for item in items where item.pathExtension.lowercased() == "part" {
+        guard let values = try? item.resourceValues(
+          forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey]
+        ),
+              values.isRegularFile == true,
+              values.isSymbolicLink != true,
+              let modifiedAt = values.contentModificationDate else {
+          continue
+        }
+        if now.timeIntervalSince(modifiedAt) > maxAge {
+          if (try? fm.removeItem(at: item)) != nil {
+            removedCount += 1
+          }
+        }
+      }
+    }
+    return removedCount
+  }
+
   static func computeStreamingSHA256(at url: URL) throws -> String {
     let handle = try FileHandle(forReadingFrom: url)
     defer { try? handle.close() }
@@ -279,10 +356,13 @@ enum ModelDownloader {
     source: ModelDownloadSourceConfig,
     modelsRoot: URL = defaultQwenModelsRootURL,
     configuration: URLSessionConfiguration = .ephemeral,
+    maxRetries: Int = 2,
+    retryBaseDelay: TimeInterval = 0.5,
     progress: @escaping @Sendable (ModelDownloadProgress) -> Void = { _ in }
   ) async throws -> InstalledQwenModel {
     try Task.checkCancellation()
     let rootURL = modelsRoot.resolvingSymlinksInPath().standardizedFileURL
+    _ = cleanupStalePartialDownloads(in: rootURL)
     let locations = qwenModelLocations(for: artifact, modelsRoot: rootURL)
     if validModel(
       at: locations.modelURL,
@@ -304,8 +384,18 @@ enum ModelDownloader {
       )
     }
 
-    let remoteURL = try downloadURL(for: artifact, source: source)
-    let allowPrivateHTTP = source.mirror == .customTeam
+    let primaryURL = try downloadURL(for: artifact, source: source)
+    var candidateTargets: [(url: URL, allowPrivateHTTP: Bool)] = [
+      (primaryURL, source.mirror == .customTeam),
+    ]
+    if let fallbackMirror = alternatePublicMirror(for: source.mirror) {
+      let fallbackSource = ModelDownloadSourceConfig(mirror: fallbackMirror, customBaseURL: "")
+      if let fallbackURL = try? downloadURL(for: artifact, source: fallbackSource),
+         fallbackURL != primaryURL {
+        candidateTargets.append((fallbackURL, false))
+      }
+    }
+
     let fileManager = FileManager.default
     let downloadsDir = rootURL.appendingPathComponent(".downloads", isDirectory: true)
     try fileManager.createDirectory(
@@ -315,52 +405,97 @@ enum ModelDownloader {
     )
 
     let partURL = partialDownloadURL(for: artifact, modelsRoot: rootURL)
-    var resumeOffset: Int64 = 0
     if let attrs = try? fileManager.attributesOfItem(atPath: partURL.path),
        attrs[.type] as? FileAttributeType == .typeRegular,
-       let existing = (attrs[.size] as? NSNumber)?.intValue {
-      if existing > 0 && existing < artifact.size {
-        resumeOffset = Int64(existing)
-      } else if existing != artifact.size {
-        try? fileManager.removeItem(at: partURL)
-      }
+       let existing = (attrs[.size] as? NSNumber)?.intValue,
+       existing > artifact.size {
+      try? fileManager.removeItem(at: partURL)
     }
 
     let existingAfterCheck = ((try? fileManager.attributesOfItem(atPath: partURL.path))?[.size] as? NSNumber)?.intValue
     let alreadyDownloadedFull = existingAfterCheck == artifact.size
     if !alreadyDownloadedFull {
-      let remainingBytes = max(Int64(0), Int64(artifact.size) - resumeOffset)
-      if let avail = try? downloadsDir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-        .volumeAvailableCapacityForImportantUsage,
-         avail > 0,
-         avail < remainingBytes + 64 * 1024 * 1024 {
-        let needMB = (remainingBytes + 64 * 1024 * 1024) / (1024 * 1024)
-        throw ModelDownloadError.ioFailure("磁盘剩余空间不足（至少需要约 \(needMB) MB）")
-      }
-      progress(ModelDownloadProgress(
-        artifact: artifact,
-        receivedBytes: resumeOffset,
-        totalBytes: Int64(artifact.size),
-        bytesPerSecond: 0,
-        stage: .connecting
-      ))
+      let effectiveMaxRetries = max(0, maxRetries)
+      let effectiveBaseDelay = max(0.0, retryBaseDelay)
+      var lastTransientError: Error?
+      var transferSucceeded = false
 
-      let transfer = ModelFileTransfer(
-        url: remoteURL,
-        artifact: artifact,
-        destinationURL: partURL,
-        resumeOffset: resumeOffset,
-        allowPrivateHTTP: allowPrivateHTTP,
-        maxRedirects: maxRedirects,
-        progress: progress
-      )
-      do {
-        try await transfer.run(configuration: configuration)
-      } catch let err as ModelDownloadError {
-        if case .sizeMismatch = err {
-          try? fileManager.removeItem(at: partURL)
+      mirrorLoop: for (mirrorIndex, target) in candidateTargets.enumerated() {
+        for attempt in 0...effectiveMaxRetries {
+          try Task.checkCancellation()
+
+          var resumeOffset: Int64 = 0
+          if let attrs = try? fileManager.attributesOfItem(atPath: partURL.path),
+             attrs[.type] as? FileAttributeType == .typeRegular,
+             let existing = (attrs[.size] as? NSNumber)?.intValue {
+            if existing == artifact.size {
+              transferSucceeded = true
+              break mirrorLoop
+            } else if existing > 0 && existing < artifact.size {
+              resumeOffset = Int64(existing)
+            } else if existing > artifact.size {
+              try? fileManager.removeItem(at: partURL)
+            }
+          }
+
+          let remainingBytes = max(Int64(0), Int64(artifact.size) - resumeOffset)
+          if let avail = try? downloadsDir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+            .volumeAvailableCapacityForImportantUsage,
+             avail > 0,
+             avail < remainingBytes + 64 * 1024 * 1024 {
+            let needMB = (remainingBytes + 64 * 1024 * 1024) / (1024 * 1024)
+            throw ModelDownloadError.ioFailure("磁盘剩余空间不足（至少需要约 \(needMB) MB）")
+          }
+          progress(ModelDownloadProgress(
+            artifact: artifact,
+            receivedBytes: resumeOffset,
+            totalBytes: Int64(artifact.size),
+            bytesPerSecond: 0,
+            stage: .connecting
+          ))
+
+          let transfer = ModelFileTransfer(
+            url: target.url,
+            artifact: artifact,
+            destinationURL: partURL,
+            resumeOffset: resumeOffset,
+            allowPrivateHTTP: target.allowPrivateHTTP,
+            maxRedirects: maxRedirects,
+            progress: progress
+          )
+          do {
+            try await transfer.run(configuration: configuration)
+            transferSucceeded = true
+            break mirrorLoop
+          } catch {
+            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+              throw CancellationError()
+            }
+            if let downloadErr = error as? ModelDownloadError, case .sizeMismatch = downloadErr {
+              try? fileManager.removeItem(at: partURL)
+              throw downloadErr
+            }
+            guard isTransientDownloadError(error) else {
+              throw error
+            }
+            lastTransientError = error
+            if attempt < effectiveMaxRetries {
+              if effectiveBaseDelay > 0 {
+                let backoff = effectiveBaseDelay * Double(1 << min(attempt, 10))
+                let nanos = UInt64(min(backoff, 30.0) * 1_000_000_000)
+                try await Task.sleep(nanoseconds: nanos)
+              } else {
+                try Task.checkCancellation()
+              }
+            } else if mirrorIndex + 1 < candidateTargets.count {
+              try Task.checkCancellation()
+            }
+          }
         }
-        throw err
+      }
+
+      if !transferSucceeded {
+        throw lastTransientError ?? ModelDownloadError.ioFailure("模型下载失败")
       }
     }
 

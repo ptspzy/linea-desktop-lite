@@ -41,14 +41,14 @@ No accounts. No telemetry. No subscriptions. No bundled gigabyte model weights i
 
 ## Key Features
 
-- **4 Local ASR Engines Side by Side**: Download, switch, and hot-reload verified local models directly in-app (`SenseVoice-Small`, `Whisper-Large-v3-Turbo`, `Qwen3-ASR 0.6B`, `Qwen3-ASR 1.7B`) with optional offline `.gguf`/`.bin` import.
-- **Resumable Mirror Downloads with SHA-256 Verification**: Streaming downloads with HTTP `Range` resume, built-in domestic accelerator (`HF-Mirror`), official `HuggingFace`, and custom team/intranet mirror URLs (flat directory or `{repo}/{revision}/{filename}` templates). Every file is verified against pinned byte count and `SHA-256` before atomic install.
+- **4 Local ASR Engines + Hardware-Tier Recommendation**: Download, switch, and hot-reload verified local models directly in-app (`SenseVoice-Small`, `Whisper-Large-v3-Turbo`, `Qwen3-ASR 0.6B`, `Qwen3-ASR 1.7B`) with optional offline `.gguf`/`.bin` import. First launch guides setup in **3 steps** and automatically recommends the best tier for your Mac (`>= 24 GB` Apple Silicon → `Qwen3-ASR 1.7B`, `8–23 GB` Apple Silicon → `Qwen3-ASR 0.6B`, Intel / `< 8 GB` → `SenseVoice-Small`).
+- **Resumable Mirror Downloads with Auto-Retry & SHA-256 Verification**: Streaming downloads with HTTP `Range` resume, transient-error exponential-backoff retries, automatic public mirror fallback (`HF-Mirror` ↔ `HuggingFace`), 7-day stale `.part` cleanup, and custom team/intranet mirror URLs (flat directory or `{repo}/{revision}/{filename}` templates). Every file is verified against pinned byte count and `SHA-256` before atomic install.
 - **Team Distribution Ready (`team-config.json`)**: Pre-configure company brand name, intranet model mirror, default ASR profile, manual update manifest URL, and optional LLM defaults without overriding existing user preferences.
-- **Native macOS 26 Liquid Glass + Warm Paper Editorial UI**: Uses native `NavigationSplitView` floating sidebar, unified toolbar, and `GlassEffectContainer` controls on macOS 26 (Tahoe), with clean macOS 13–25 native fallbacks and silent menu-bar residency.
-- **Low-Latency Capture & Real-Time Subtitles**: Selectable audio inputs (System Default, Built-in Mic Preferred to avoid Bluetooth HFP latency, or specific hardware), 3 capture modes (`Near-Field Focus` with macOS VPIO, `Soft-Gate Only`, `Standard`), live two-tone floating subtitle preview, silence-aware segmentation, and 10-minute local retry for failed recordings.
-- **Developer-Friendly Text Pipeline**: Native punctuation, 0 ms Pangu CJK-Latin spacing, spoken branch/version formatting (`dev/1.1`, `v1.2.3`), numbered list formatting, visual personal vocabulary CRUD, workspace scanner (`.linea-vocabulary.json` + Git branch hotwords), two-layer pinyin/Latin phonetic matching, and 0 ms exact-utterance quick phrases (`quick-phrases.json`).
-- **Opt-In LLM Polish & Voice-to-Edit (Disabled by Default)**: Works with local `Ollama` (`qwen2.5:3b` recommended), `LM Studio`, or any HTTPS OpenAI-compatible endpoint. API keys stay strictly in macOS Keychain, system prompts are customizable with presets, and timeouts fall back silently to local ASR output.
-- **Cursor-Safe Delivery & Local Insights**: Direct Accessibility insertion on native Apple text views (zero clipboard mutation), transient `Cmd+V` fallback with automatic clipboard restore elsewhere, password-field skipping, searchable history, and a 16-week activity graph.
+- **Native macOS 26 Liquid Glass + Warm Paper Editorial UI**: Uses native `NavigationSplitView` floating sidebar, unified toolbar, and `GlassEffectContainer` controls on macOS 26 (Tahoe), with clean macOS 13–25 native fallbacks, silent menu-bar residency, and multi-monitor/notch-safe floating HUD & live subtitle positioning.
+- **Low-Latency Capture, Mouse-Chord Guard & Route Recovery**: Selectable audio inputs (System Default, Built-in Mic Preferred to avoid Bluetooth HFP latency, or specific hardware), 3 capture modes (`Soft-Gate Only`, `Near-Field Focus` with macOS VPIO, `Standard`), mouse-click chord cancellation for modifier shortcuts, automatic mid-recording audio-route switch recovery, live two-tone floating subtitle preview, relaxed pause segmentation, and 10-minute local retry for failed recordings.
+- **Developer-Friendly Text Pipeline & 3 Punctuation Styles**: Pause-punctuation smoothing with 3 selectable styles (**Smart Punctuation**, **Space on Pause**, **No Punctuation**), 0 ms Pangu CJK-Latin spacing, spoken branch/version formatting (`dev/1.1`, `v1.2.3`), numbered list formatting, visual personal vocabulary CRUD (strictly prioritized over built-in tech aliases), workspace scanner (`.linea-vocabulary.json` + Git branch hotwords), two-layer pinyin/Latin phonetic matching, and 0 ms exact-utterance quick phrases (`quick-phrases.json`).
+- **Opt-In LLM Polish & Voice-to-Edit (Disabled by Default)**: Works with local `Ollama` (`qwen2.5:3b` recommended), `LM Studio`, or any HTTPS OpenAI-compatible endpoint (automatic HTTP redirects disabled). API keys stay strictly in macOS Keychain, sensitive tokens/credentials are automatically redacted before context extraction or LLM requests, `<think>` tags and stray fences are stripped from Voice-to-Edit output, and timeouts fall back silently to local ASR output.
+- **Commercial Security, Incognito History & Signed Updates**: Random 256-bit Bearer authentication on the loopback ASR server with crash-orphan reaping; direct Accessibility insertion with system-wide focus PID verification (preventing Spotlight/Raycast/Alfred background leaks) and Input Monitoring / re-grant diagnostics; `.currentHostOnly` transient `Cmd+V` fallback with concealed/large clipboard protection; password-field skipping; Ed25519-signed manual update checks (pre-configured for official GitHub Releases with zero background network calls) + Apple Developer Team ID DMG verification; searchable history with **Incognito (`Never`)** mode, launch-time retention, and a 16-week activity graph.
 
 ---
 
@@ -86,12 +86,11 @@ make runtime-$(uname -m)
 make run
 ```
 
-On first launch without an installed model, Linea Lite opens directly to **Model Engine**:
+On first launch without an installed model, Linea Lite walks through a **3-step guided onboarding** on **Voice Input**:
 
-1. Choose a download mirror (**HF-Mirror**, **HuggingFace**, or **Custom Team Mirror**) or click **Local Import…**.
-2. Download your preferred ASR model — integrity is verified via exact size + `SHA-256`.
-3. Grant **Microphone** and **Accessibility** permissions when prompted.
-4. Tap or hold **Right Option** (customizable) to dictate anywhere on macOS.
+1. Install the hardware-recommended local ASR model (choose **HF-Mirror**, **HuggingFace**, **Custom Team Mirror**, or **Local Import…** — integrity is verified via exact size + `SHA-256`).
+2. Grant **Microphone** and **Accessibility** permissions when prompted.
+3. Tap or hold **Right Option** (customizable) to dictate your first sentence anywhere on macOS.
 
 ---
 
@@ -144,24 +143,27 @@ make test-hud             # Floating HUD state & layout tests
 make test-capture         # Real macOS AVAudioEngine 3-mode capture matrix
 make test-capture-e2e     # Real speech fixtures -> LiveAudioSession -> CrispASR
 make test-quality         # Real-model CER & developer-term gates (supports all 4 profiles)
+./scripts/stress-100.sh   # 100-round real-model ASR endurance, RSS, FD & cancel-race gate
 
 # Universal DMG (arm64 + x86_64, zero bundled model weights)
 make runtimes
 make package
 
-# Signed & Apple-notarized release DMG
+# Signed & Apple-notarized release DMG (staples both .app for offline Macs and final .dmg)
 make release \
   SIGN_IDENTITY="Developer ID Application: Your Organization (TEAMID)" \
   NOTARY_PROFILE="linea-notary"
 ```
 
-Generate an opt-in HTTPS manual update manifest after notarization:
+Generate an Ed25519-signed HTTPS manual update manifest after notarization (pure Python stdlib, no Homebrew OpenSSL required; accepts either `LINEA_UPDATE_SIGNING_KEY_FILE` PKCS#8 PEM/DER or `LINEA_UPDATE_SIGNING_KEY_BASE64` raw 32-byte seed):
 
 ```bash
+LINEA_UPDATE_SIGNING_KEY_FILE="$HOME/.config/linea-lite/update-signing-key.pem" \
+LINEA_UPDATE_RELEASE_NOTES="Release highlights for 0.4.0" \
 ./scripts/create-update-manifest.sh \
-  build/Linea-Lite-0.3.0-macos-universal.dmg \
-  0.3.0 \
-  https://releases.example.com/Linea-Lite-0.3.0-macos-universal.dmg \
+  build/Linea-Lite-0.4.0-macos-universal.dmg \
+  0.4.0 \
+  https://releases.example.com/Linea-Lite-0.4.0-macos-universal.dmg \
   13.0 > update-manifest.json
 ```
 

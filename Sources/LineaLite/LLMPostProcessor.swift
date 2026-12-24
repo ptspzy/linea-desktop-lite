@@ -568,7 +568,8 @@ private func buildCorrectionPromptMessages(
     )
   }
   if config.sendWindowContext {
-    let appWindow = [context.appName, context.windowTitle]
+    let redactedWindowTitle = context.windowTitle.map(redactedSensitiveContext)
+    let appWindow = [context.appName, redactedWindowTitle]
       .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
       .filter { !$0.isEmpty }
       .joined(separator: " — ")
@@ -576,8 +577,9 @@ private func buildCorrectionPromptMessages(
       let label = hasChinese && effective != .typoOnly ? "窗口" : "Window"
       userSections.append("\(label): \(String(appWindow.prefix(140)))")
     }
-    if let surrounding = context.surroundingText?.trimmingCharacters(in: .whitespacesAndNewlines),
-       !surrounding.isEmpty {
+    if let rawSurrounding = context.surroundingText?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !rawSurrounding.isEmpty {
+      let surrounding = redactedSensitiveContext(rawSurrounding)
       let label = hasChinese && effective != .typoOnly ? "上下文" : "Context"
       userSections.append("\(label): \(String(surrounding.suffix(240)))")
     }
@@ -753,7 +755,7 @@ func parseLLMChatCompletionContent(from data: Data) -> String? {
   }
   guard let rawContent = content else { return nil }
   // Reject truncated unclosed reasoning blocks instead of leaking thought text.
-  if rawContent.contains("<think>") && !rawContent.contains("</think>") {
+  if containsUnclosedReasoningTag(in: rawContent) {
     return nil
   }
   var stripped = stripReasoningTags(from: rawContent)
@@ -778,15 +780,53 @@ func parseLLMChatCompletionContent(from data: Data) -> String? {
           let extracted = (object["result"] as? String) ?? (object["text"] as? String) else {
       return nil
     }
-    let clean = extracted.trimmingCharacters(in: .whitespacesAndNewlines)
+    if containsUnclosedReasoningTag(in: extracted) {
+      return nil
+    }
+    let clean = stripReasoningTags(from: extracted)
     return clean.isEmpty ? nil : clean
   }
   return stripped
 }
 
 private let llmReasoningTagExpression = try! NSRegularExpression(
-  pattern: #"(?s)<think>.*?</think>"#
+  pattern: #"(?si)<think>.*?</think>"#
 )
+
+private let voiceEditOuterFenceExpression = try! NSRegularExpression(
+  pattern: #"^```[A-Za-z0-9_+#.-]*[ \t]*\r?\n([\s\S]*?)\r?\n```$"#
+)
+
+private func containsUnclosedReasoningTag(in value: String) -> Bool {
+  let lower = value.lowercased()
+  guard let openRange = lower.range(of: "<think>", options: .backwards) else {
+    return false
+  }
+  return lower.range(of: "</think>", range: openRange.upperBound..<lower.endIndex) == nil
+}
+
+private func stripStrayOuterMarkdownFence(from value: String, selectedText: String) -> String {
+  guard !selectedText.contains("```") else { return value }
+  let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard trimmed.hasPrefix("```"), trimmed.hasSuffix("```"), trimmed.count > 6 else {
+    return trimmed
+  }
+  let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+  if let match = voiceEditOuterFenceExpression.firstMatch(in: trimmed, range: range),
+     let innerRange = Range(match.range(at: 1), in: trimmed) {
+    let inner = String(trimmed[innerRange])
+    if !inner.contains("```") {
+      return inner.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+  }
+  if !trimmed.contains("\n") {
+    let inner = String(trimmed.dropFirst(3).dropLast(3))
+    if !inner.contains("```") {
+      return inner.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+  }
+  return trimmed
+}
 
 private let llmWrappingQuotePairs: [(String, String)] = [
   ("\"", "\""), ("「", "」"), ("“", "”"),
@@ -799,7 +839,8 @@ private let llmForbiddenPrefixes: [String] = [
 ]
 
 func stripReasoningTags(from value: String) -> String {
-  if value.contains("<think>") && value.contains("</think>") {
+  let lower = value.lowercased()
+  if lower.contains("<think>") && lower.contains("</think>") {
     return autoreleasepool {
       let range = NSRange(value.startIndex..<value.endIndex, in: value)
       return llmReasoningTagExpression
@@ -844,7 +885,7 @@ func validatedLLMCorrectionDetailed(
   strategy: EffectiveLLMStrategy = .typoOnly
 ) -> LLMValidationResult {
   let originalTrimmed = original.trimmingCharacters(in: .whitespacesAndNewlines)
-  if rawCandidate.contains("<think>") && !rawCandidate.contains("</think>") {
+  if containsUnclosedReasoningTag(in: rawCandidate) {
     return .rejected(reason: "unclosed-think")
   }
   var candidate = stripReasoningTags(from: rawCandidate)
@@ -957,8 +998,11 @@ func validatedLLMCorrectionDetailed(
 }
 
 func validatedVoiceEditResult(selectedText: String, candidate rawCandidate: String, singleLineOnly: Bool) -> String? {
-  if rawCandidate.contains("<think>") && !rawCandidate.contains("</think>") { return nil }
-  let candidate = stripReasoningTags(from: rawCandidate)
+  if containsUnclosedReasoningTag(in: rawCandidate) { return nil }
+  var candidate = stripReasoningTags(from: rawCandidate)
+  candidate = stripStrayOuterMarkdownFence(from: candidate, selectedText: selectedText)
+  if containsUnclosedReasoningTag(in: candidate) { return nil }
+  candidate = stripReasoningTags(from: candidate)
   guard !candidate.isEmpty else { return nil }
   if singleLineOnly && candidate.contains("\n") { return nil }
   let maxChars = max(2_000, selectedText.count * 4)
@@ -1442,15 +1486,15 @@ func correctTranscriptWithLLM(
 }
 
 private let voiceEditChineseSelectionRefExpression = try! NSRegularExpression(
-  pattern: #"^(?:(?:请|麻烦|帮我|帮忙)?(?:把|将|给)(?:这[段句行]|上面(?:那|这)?[段句]?|下面(?:那|这)?[段句]?|选中的?)(?:话|内容|文字|代码|文本)?.*(?:翻译|翻成|译成|改写|润色|精简|缩短|扩写|总结|概括|整理|改成|换成|重写|优化|修正|加注释|写注释|补注释|修语法|格式化|分点|列表|(?:改得更|写得更|变得更|调得更|更)?(?:正式|委婉|礼貌|专业|口语|简洁)(?:一点|一些)?)|(?:请|麻烦|帮我|帮忙)?(?:翻译|改写|润色|精简|缩短|扩写|总结|概括|整理|重写|优化|修正)(?:一下)?(?:这[段句行]|上面(?:那|这)?[段句]?|下面(?:那|这)?[段句]?|选中的?)(?:话|内容|文字|代码|文本)?|(?:请|麻烦|帮我|帮忙)(?:这[段句行]|上面(?:那|这)?[段句]?|下面(?:那|这)?[段句]?|选中的?)(?:话|内容|文字|代码|文本)?.*(?:翻译|翻成|译成|改写|润色|精简|缩短|扩写|总结|概括|整理|改成|换成|重写|优化|修正|加注释|写注释|补注释|修语法|格式化|分点|列表|(?:改得更|写得更|变得更|调得更)(?:正式|委婉|礼貌|专业|口语|简洁)|(?:正式|委婉|礼貌|专业|口语|简洁)(?:一点|一些)))"#
+  pattern: #"^(?:(?:请|麻烦|帮我|帮忙)?(?:把|将|给)(?:这[段句行]|上面(?:那|这)?[段句]?的?|下面(?:那|这)?[段句]?的?|选中的?)(?:话|内容|文字|代码|文本)?.*(?:翻译|翻成|译成|改写|润色|精简|缩短|扩写|总结|概括|整理|改成|换成|重写|优化|修正|加注释|写注释|补注释|修语法|格式化|分点|列表|(?:改得更|写得更|变得更|调得更|更)?(?:正式|委婉|礼貌|专业|口语|简洁)(?:一点|一些)?)|(?:请|麻烦|帮我|帮忙)?(?:翻译|改写|润色|精简|缩短|扩写|总结|概括|整理|重写|优化|修正)(?:一下)?(?:这[段句行]|上面(?:那|这)?[段句]?的?|下面(?:那|这)?[段句]?的?|选中的?)(?:话|内容|文字|代码|文本)?|(?:请|麻烦|帮我|帮忙)(?:这[段句行]|上面(?:那|这)?[段句]?的?|下面(?:那|这)?[段句]?的?|选中的?)(?:话|内容|文字|代码|文本)?.*(?:翻译|翻成|译成|改写|润色|精简|缩短|扩写|总结|概括|整理|改成|换成|重写|优化|修正|加注释|写注释|补注释|修语法|格式化|分点|列表|(?:改得更|写得更|变得更|调得更)(?:正式|委婉|礼貌|专业|口语|简洁)|(?:正式|委婉|礼貌|专业|口语|简洁)(?:一点|一些)))"#
 )
 
 private let voiceEditChineseImperativeExpression = try! NSRegularExpression(
-  pattern: #"^(?:请|麻烦|帮我|帮忙)?(?:翻译成|翻成|译成|翻译一下|改写成|改写一下|润色一下|润色成|精简一下|缩短一点|缩短一下|扩写一下|总结一下|总结成|概括一下|整理成|分点整理|加注释|加上注释|写注释|补注释|修一下语法|修正语法|格式化一下|正式一点|委婉一点|礼貌一点|专业一点|口语一点|简洁一点|写得更(?:正式|委婉|礼貌|专业|简洁))"#
+  pattern: #"^(?:请|麻烦|帮我|帮忙)?(?:(?:翻译成|翻成|译成|改写成|润色成|总结成|概括成|整理成)[^，。！？,!?\s]{1,14}|(?:翻译一下|改写一下|润色一下|精简一下|缩短一点|缩短一下|扩写一下|总结一下|概括一下|整理一下|分点整理|加注释|加上注释|写注释|补注释|修一下语法|修正语法|格式化一下|正式一点|委婉一点|礼貌一点|专业一点|口语一点|简洁一点|写得更(?:正式|委婉|礼貌|专业|简洁)))(?:[，,\s]+(?:(?:翻译成|翻成|译成|改成|改写成|润色成|总结成|整理成)[^，。！？,!?\s]{1,12}|(?:用|换成)(?:中文|英文|英语|日语|韩语|法语|德语|地道英文|书面语|口语|列表|分点)|(?:更|写得更|改得更)?(?:正式|委婉|礼貌|专业|口语|简洁|地道|自然)(?:一点|一些)?|分点(?:整理|列出)?))?(?:吧|哈|啊|呀|哦)?[。！!.]*$"#
 )
 
 private let voiceEditEnglishImperativeExpression = try! NSRegularExpression(
-  pattern: #"^(?i)(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:translate\b|rewrite\b|polish\b|summarize\b|shorten\b|expand\b|rephrase\b|make\s+(?:this|it)\b|turn\s+(?:this|it)\s+into\b|convert\s+(?:this\s+)?to\b|fix\s+(?:the\s+)?grammar\b|add\s+comments\b|format\s+as\s+bullet)"#
+  pattern: #"^(?i)(?:(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:(?:translate|rewrite|polish|summarize|shorten|expand|rephrase)(?:\s+(?:this(?:\s+(?:text|paragraph|sentence|line|code|selection|message|part))?|it|these|the\s+selected(?:\s+(?:text|paragraph|sentence|line|code|part))?|the\s+selection)(?:\s+(?:to|into|in|as|for|more|with)\b.*)?|\s+(?:to|into|in|as)\s+\S.*)|(?:make|turn)\s+(?:this(?:\s+(?:text|paragraph|sentence|line|code))?|it)\s+\S.*|convert\s+(?:(?:this(?:\s+(?:text|code))?|it)\s+)?to\s+\S.*|fix\s+(?:the\s+)?grammar(?:\s+(?:here|in\s+(?:this|it)|of\s+(?:this|it)))?|add\s+(?:inline\s+|brief\s+|concise\s+|chinese\s+|english\s+)?comments(?:\s+(?:here|to\s+(?:this(?:\s+code)?|it)))?|format(?:\s+(?:this|it))?\s+as\s+bullet(?:s|\s+points?)?)|(?:please\s+|can\s+you\s+|could\s+you\s+)(?:translate|rewrite|polish|summarize|shorten|expand|rephrase))(?:\s+please)?[.!?]*$"#
 )
 
 private let voiceEditNonCommandMarkers: [String] = [

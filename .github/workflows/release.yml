@@ -61,17 +61,8 @@ jobs:
           security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
 
-      - name: Package Universal DMG
-        env:
-          SIGN_IDENTITY: ${{ secrets.SIGN_IDENTITY }}
-        run: |
-          if [ -n "$SIGN_IDENTITY" ]; then
-            make package SIGN_IDENTITY="$SIGN_IDENTITY" SIGN_FLAGS="--options runtime --timestamp"
-          else
-            make package
-          fi
-
-      - name: Notarize and staple DMG (optional)
+      - name: Configure Apple notarization profile (optional)
+        id: notary-setup
         env:
           SIGN_IDENTITY: ${{ secrets.SIGN_IDENTITY }}
           ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
@@ -85,8 +76,10 @@ jobs:
             echo "SIGN_IDENTITY not configured; skipping Apple notarization."
             exit 0
           fi
-          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)"
-          DMG="build/Linea-Lite-${VERSION}-macos-universal.dmg"
+          if ! security find-identity -v -p codesigning | /usr/bin/grep -Fq "\"$SIGN_IDENTITY\""; then
+            echo "Developer ID signing identity not available in keychain; skipping Apple notarization."
+            exit 0
+          fi
           KEY_PATH=""
           cleanup_key() {
             if [ -n "$KEY_PATH" ] && [ -f "$KEY_PATH" ]; then
@@ -121,7 +114,20 @@ jobs:
             echo "Apple notarization credentials not configured; skipping notarization."
             exit 0
           fi
-          NOTARY_PROFILE="linea-ci-notary" ./scripts/notarize.sh "$DMG"
+          echo "profile=linea-ci-notary" >> "$GITHUB_OUTPUT"
+
+      - name: Package Universal DMG (notarize and staple .app + .dmg when configured)
+        env:
+          SIGN_IDENTITY: ${{ secrets.SIGN_IDENTITY }}
+          NOTARY_PROFILE: ${{ steps.notary-setup.outputs.profile }}
+        run: |
+          if [ -n "$SIGN_IDENTITY" ] && [ -n "$NOTARY_PROFILE" ]; then
+            make package SIGN_IDENTITY="$SIGN_IDENTITY" SIGN_FLAGS="--options runtime --timestamp" NOTARY_PROFILE="$NOTARY_PROFILE"
+          elif [ -n "$SIGN_IDENTITY" ]; then
+            make package SIGN_IDENTITY="$SIGN_IDENTITY" SIGN_FLAGS="--options runtime --timestamp"
+          else
+            make package
+          fi
 
       - name: Run app smoke test
         run: make smoke

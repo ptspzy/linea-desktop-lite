@@ -134,6 +134,17 @@ func modifierKeyPressed(
   return isDown
 }
 
+/// Returns true for event types that turn a held modifier-only shortcut into a chord
+/// (e.g. Right Option + Arrow, Right Command + Click opening a browser tab, Right Option + Click for multi-cursor).
+func isModifierChordEventType(_ type: NSEvent.EventType) -> Bool {
+  switch type {
+  case .keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown:
+    true
+  default:
+    false
+  }
+}
+
 struct PushToTalkState {
   private(set) var isPressed = false
   private(set) var chordCancelled = false
@@ -152,12 +163,34 @@ struct PushToTalkState {
     return .released
   }
 
-  /// Marks an active modifier hold as part of a keyboard chord (e.g. Right Option + Left Arrow)
+  /// Marks an active modifier hold as part of a keyboard or mouse chord
+  /// (e.g. Right Option + Left Arrow, Right Command + Click)
   /// so releasing the modifier does not latch recording. Returns `true` if a live hold was cancelled.
   mutating func cancelActiveHoldForChord() -> Bool {
     guard isPressed, !chordCancelled else { return false }
     chordCancelled = true
     return true
+  }
+
+  /// Evaluates a keyboard or mouse-click event while a modifier-only shortcut may be held.
+  /// Calls `cancelActiveSession` only when using a modifier-only shortcut with an active, uncancelled hold.
+  /// Returns `true` if the active hold was cancelled.
+  @discardableResult
+  mutating func handleChordInterrupt(
+    eventType: NSEvent.EventType,
+    isRepeat: Bool = false,
+    hasCustomShortcut: Bool = false,
+    cancelActiveSession: () -> Bool
+  ) -> Bool {
+    guard !hasCustomShortcut,
+          isModifierChordEventType(eventType),
+          !isRepeat,
+          isPressed,
+          !chordCancelled,
+          cancelActiveSession() else {
+      return false
+    }
+    return cancelActiveHoldForChord()
   }
 }
 

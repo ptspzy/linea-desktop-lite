@@ -58,7 +58,7 @@ func runHistoryRegressionTests() throws {
     precondition(policyStore.entries.count == 3, "Default must not prune by age")
     precondition(policyStore.setRetention(policy, now: now))
     precondition(policyStore.entries == [first, boundary], "Retention includes its entire boundary day")
-    let reloaded = HistoryStore(url: policyURL)
+    let reloaded = HistoryStore(url: policyURL, now: now)
     precondition(reloaded.retention == policy && reloaded.entries == policyStore.entries)
     let later = Calendar.current.date(byAdding: .day, value: policy.rawValue + 1, to: now)!
     precondition(reloaded.applyRetention(now: later) && reloaded.entries.isEmpty)
@@ -146,6 +146,68 @@ func runHistoryRegressionTests() throws {
     llmApplied: true
   )
   precondition(filteredHistoryEntries([polishedEntry], query: "明天下午三点") == [polishedEntry], "history search must match rawText")
+
+  // Retention rawValue stability & incognito metadata.
+  precondition(HistoryRetention.never.rawValue == -1)
+  precondition(HistoryRetention.keep500.rawValue == 0)
+  precondition(HistoryRetention.days7.rawValue == 7)
+  precondition(HistoryRetention.days30.rawValue == 30)
+  precondition(HistoryRetention.days90.rawValue == 90)
+  precondition(HistoryRetention.never.title == "不保存历史（无痕模式）")
+  precondition(HistoryRetention.never.days == nil)
+
+  // Launch-time retention enforcement: opening a store with non-keep500 policy immediately prunes expired entries on init.
+  let launchURL = root.appendingPathComponent("launch-retention.json")
+  let launchSeed = HistoryStore(url: launchURL, now: now)
+  precondition(launchSeed.append(first, now: now))
+  precondition(launchSeed.setRetention(.days7, now: now))
+  precondition(launchSeed.entries == [first])
+  let eightDaysLater = Calendar.current.date(byAdding: .day, value: 8, to: now)!
+  let launchPruned = HistoryStore(url: launchURL, now: eightDaysLater)
+  precondition(launchPruned.retention == .days7 && launchPruned.entries.isEmpty, "init must immediately apply retention when retention != .keep500")
+  let diskAfterLaunchPrune = try String(contentsOf: launchURL, encoding: .utf8)
+  precondition(!diskAfterLaunchPrune.contains(first.id), "Launch-time pruning must persist pruned entries to disk")
+
+  // Default wall-clock init pruning for genuinely expired entries under .days7.
+  let wallNow = Date()
+  let wallExpiredURL = root.appendingPathComponent("wall-expired.json")
+  let wallOldEntry = HistoryEntry(id: "wall-old", createdAt: wallNow.addingTimeInterval(-20 * 86_400), text: "stale entry", duration: 1, appName: nil)
+  let wallFreshEntry = HistoryEntry(id: "wall-fresh", createdAt: wallNow, text: "fresh entry", duration: 1, appName: nil)
+  let wallSeed = HistoryStore(url: wallExpiredURL, now: wallNow.addingTimeInterval(-20 * 86_400))
+  precondition(wallSeed.append(wallOldEntry, now: wallNow.addingTimeInterval(-20 * 86_400)))
+  precondition(wallSeed.setRetention(.days7, now: wallNow.addingTimeInterval(-20 * 86_400)))
+  let wallPruned = HistoryStore(url: wallExpiredURL)
+  precondition(wallPruned.entries.isEmpty, "Default init must prune expired entries on launch")
+  precondition(wallPruned.append(wallFreshEntry, now: wallNow) && wallPruned.entries == [wallFreshEntry])
+
+  // Incognito mode (.never): clears retained entries, persists policy -1, never appends/writes transcripts to disk.
+  let incognitoURL = root.appendingPathComponent("incognito.json")
+  let incognitoStore = HistoryStore(url: incognitoURL, now: now)
+  precondition(incognitoStore.append(first, now: now))
+  precondition(incognitoStore.append(second, now: now))
+  precondition(incognitoStore.entries == [first, second])
+  precondition(incognitoStore.setRetention(.never, now: now))
+  precondition(incognitoStore.retention == .never && incognitoStore.entries.isEmpty, "Switching to .never must clear retained entries")
+  let incognitoSnapshot = try Data(contentsOf: incognitoURL)
+  let secretEntry = HistoryEntry(id: "incognito-secret", createdAt: now, text: "敏感无痕内容XYZ", duration: 2, appName: "Safari")
+  precondition(incognitoStore.append(secretEntry, now: now), "Incognito append returns true cleanly without failing")
+  precondition(incognitoStore.entries.isEmpty, "Incognito append must not retain entries in memory")
+  let incognitoAfterAppend = try Data(contentsOf: incognitoURL)
+  precondition(incognitoAfterAppend == incognitoSnapshot, "Incognito append must never rewrite or write transcripts to disk")
+  precondition(!(String(data: incognitoAfterAppend, encoding: .utf8) ?? "").contains("敏感无痕内容XYZ"))
+  let reloadedIncognito = HistoryStore(url: incognitoURL, now: now)
+  precondition(reloadedIncognito.retention == .never && reloadedIncognito.entries.isEmpty)
+  // Even if an incognito archive somehow contains entries on disk, init purges them immediately.
+  let leakedIncognitoJSON = #"{"entries":[{"id":"leaked","createdAt":1783000000000,"text":"leaked secret","duration":1}],"retention":-1}"#
+  try Data(leakedIncognitoJSON.utf8).write(to: incognitoURL)
+  let purgedIncognito = HistoryStore(url: incognitoURL, now: now)
+  precondition(purgedIncognito.retention == .never && purgedIncognito.entries.isEmpty, "init must purge any lingering entries when retention == .never")
+  let purgedDiskText = try String(contentsOf: incognitoURL, encoding: .utf8)
+  precondition(!purgedDiskText.contains("leaked secret"))
+  // Leaving incognito mode resumes normal persistence.
+  precondition(purgedIncognito.setRetention(.keep500, now: now))
+  precondition(purgedIncognito.append(first, now: now) && purgedIncognito.entries == [first])
+
   print("History regression tests passed")
 }
 

@@ -122,12 +122,12 @@ func historyActivityLevel(characters: Int, maximum: Int) -> Int {
 }
 
 func filteredHistoryEntries(_ entries: [HistoryEntry], query: String) -> [HistoryEntry] {
-  let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
-  guard !query.isEmpty else { return entries }
-  return entries.filter {
-    $0.text.localizedCaseInsensitiveContains(query)
-      || ($0.rawText?.localizedCaseInsensitiveContains(query) ?? false)
-      || ($0.appName?.localizedCaseInsensitiveContains(query) ?? false)
+  let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !trimmed.isEmpty else { return entries }
+  return entries.filter { entry in
+    entry.text.range(of: trimmed, options: .caseInsensitive) != nil
+      || (entry.rawText?.range(of: trimmed, options: .caseInsensitive) != nil)
+      || (entry.appName?.range(of: trimmed, options: .caseInsensitive) != nil)
   }
 }
 
@@ -144,7 +144,7 @@ final class HistoryStore {
   private(set) var retention: HistoryRetention
   private(set) var recoveredCorruptFileURL: URL?
 
-  init(url: URL = HistoryStore.defaultURL, limit: Int = 500) {
+  init(url: URL = HistoryStore.defaultURL, limit: Int = 500, now: Date = Date()) {
     self.url = url
     self.limit = max(1, limit)
     retention = .keep500
@@ -161,11 +161,15 @@ final class HistoryStore {
       }
     }
     entries.sort { $0.createdAt > $1.createdAt }
+    if retention != .keep500 {
+      _ = applyRetention(now: now)
+    }
   }
 
   @discardableResult
   func append(_ entry: HistoryEntry, now: Date = Date()) -> Bool {
-    persist(retained(entries + [entry], policy: retention, now: now), retention: retention)
+    guard retention != .never else { return true }
+    return persist(retained(entries + [entry], policy: retention, now: now), retention: retention)
   }
 
   @discardableResult
@@ -244,6 +248,9 @@ final class HistoryStore {
   private func retained(
     _ entries: [HistoryEntry], policy: HistoryRetention, now: Date
   ) -> [HistoryEntry] {
+    if policy == .never {
+      return []
+    }
     let cutoff = policy.days.flatMap {
       Calendar.current.date(byAdding: .day, value: 1 - $0, to: Calendar.current.startOfDay(for: now))
     }
@@ -325,14 +332,24 @@ final class HistoryStore {
 }
 
 enum HistoryRetention: Int, Codable, CaseIterable {
+  case never = -1
   case keep500 = 0
   case days7 = 7
   case days30 = 30
   case days90 = 90
 
-  var days: Int? { self == .keep500 ? nil : rawValue }
+  var days: Int? {
+    switch self {
+    case .never, .keep500: nil
+    case .days7, .days30, .days90: rawValue
+    }
+  }
 
   var title: String {
-    self == .keep500 ? "保留最近 500 条（默认）" : "保留最近 \(rawValue) 天（最多 500 条）"
+    switch self {
+    case .never: "不保存历史（无痕模式）"
+    case .keep500: "保留最近 500 条（默认）"
+    case .days7, .days30, .days90: "保留最近 \(rawValue) 天（最多 500 条）"
+    }
   }
 }

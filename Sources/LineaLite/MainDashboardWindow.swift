@@ -196,7 +196,7 @@ struct DashboardRootView: View {
           .font(.system(size: 11, design: .monospaced))
           .foregroundColor(theme.muted)
       } else if (tab == .modelEngine && !viewModel.hasActiveInstalledModel)
-                  || (tab == .voiceInput && (!viewModel.microphoneAuthorized || !viewModel.accessibilityAuthorized)) {
+                  || (tab == .voiceInput && (!viewModel.microphoneAuthorized || !viewModel.accessibilityAuthorized || !viewModel.inputMonitoringAuthorized)) {
         Circle()
           .fill(theme.warning)
           .frame(width: 6, height: 6)
@@ -333,11 +333,12 @@ struct DashboardRootView: View {
   }
 
   private var orderedRetentions: [HistoryRetention] {
-    [.days7, .days30, .days90, .keep500]
+    [.never, .days7, .days30, .days90, .keep500]
   }
 
   private func retentionLabel(_ retention: HistoryRetention) -> String {
     switch retention {
+    case .never: "不保存（无痕）"
     case .days7: "保留 7 天"
     case .days30: "保留 30 天"
     case .days90: "保留 90 天"

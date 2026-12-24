@@ -1359,6 +1359,26 @@ struct SettingsPageView: View {
 
             HairlineDivider().padding(.leading, 16)
 
+            LineaSettingsRow(
+              "历史保存期限",
+              caption: viewModel.historyRetention == .never
+                ? "无痕模式：不保存听写历史与统计"
+                : "超期记录将在启动与定期检查时自动清理"
+            ) {
+              Picker("", selection: Binding(
+                get: { viewModel.historyRetention },
+                set: { viewModel.onSetHistoryRetention?($0) }
+              )) {
+                ForEach(orderedRetentions, id: \.self) { policy in
+                  Text(policy.title).tag(policy)
+                }
+              }
+              .labelsHidden()
+              .fixedSize()
+            }
+
+            HairlineDivider().padding(.leading, 16)
+
             LineaSettingsRow("开机自动启动", caption: "登录后静默常驻菜单栏") {
               Toggle("开机自动启动", isOn: Binding(
                 get: { viewModel.launchAtLogin },
@@ -1370,16 +1390,16 @@ struct SettingsPageView: View {
           }
         }
 
-        // Group 2: Team Update Feed
+        // Group 2: Update Feed
         VStack(alignment: .leading, spacing: 10) {
-          SectionTitleBar(title: "团队更新源", trailing: viewModel.updateStatusText)
+          SectionTitleBar(title: "软件更新源", trailing: viewModel.updateStatusText)
 
           LineaGroupedSurface {
-            SettingKeyValueRow("清单地址", caption: "仅手动检查 · HTTPS") {
+            SettingKeyValueRow("清单地址", caption: "仅手动检查 · 清空保存即关闭更新") {
               VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                   TextField(
-                    "https://releases.company.internal/linea/update.json",
+                    "留空保存可永久关闭更新检查",
                     text: $manifestInput
                   )
                   .lineaInputField()
@@ -1402,6 +1422,10 @@ struct SettingsPageView: View {
               }
             }
           }
+        }
+
+        if !viewModel.accessibilityAuthorized || !viewModel.inputMonitoringAuthorized {
+          permissionGuidanceNotice
         }
 
         // Group 3: Local Diagnostics (Collapsed by default)
@@ -1488,6 +1512,35 @@ struct SettingsPageView: View {
     .onChange(of: viewModel.updateManifestURL) {
       manifestInput = $0
       viewModel.draftUpdateManifestURL = $0
+    }
+  }
+
+  private var orderedRetentions: [HistoryRetention] {
+    [.never, .days7, .days30, .days90, .keep500]
+  }
+
+  private var permissionGuidanceMessage: String {
+    if !viewModel.accessibilityAuthorized && !viewModel.inputMonitoringAuthorized {
+      return "辅助功能与输入监控尚未生效：若更新/重签后列表中已勾选，请先点「−」移除再点「+」重新添加"
+    }
+    if !viewModel.accessibilityAuthorized {
+      return "辅助功能尚未生效：若更新/重签后列表中已勾选，请先点「−」移除再点「+」重新添加"
+    }
+    return "「输入监控」未授权，全局快捷键或组合键防误触可能失效（如已勾选仍无效，请先点「−」移除再点「+」重新添加）"
+  }
+
+  private var permissionGuidanceNotice: some View {
+    LineaStatusNotice(tone: .warning, message: permissionGuidanceMessage) {
+      HStack(spacing: 8) {
+        if !viewModel.accessibilityAuthorized {
+          Button("辅助功能") { viewModel.onFixAccessibility?() }
+            .buttonStyle(LineaQuietButtonStyle(compact: true))
+        }
+        if !viewModel.inputMonitoringAuthorized {
+          Button("输入监控") { viewModel.onFixInputMonitoring?() }
+            .buttonStyle(LineaQuietButtonStyle(compact: true))
+        }
+      }
     }
   }
 }

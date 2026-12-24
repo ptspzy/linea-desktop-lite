@@ -1,3 +1,73 @@
+# 0.4.0 Commercial Hardening, Pause-Punctuation Control, Onboarding & Ed25519 Signed Updates
+
+Local run: 2026-12-24 (Apple Silicon `arm64`, Universal `arm64 + x86_64` build, Bundle ID
+`com.linea.lite`). Added P0 commercial security & reliability hardening (per-session random 256-bit
+`CRISPASR_API_KEYS` loopback Bearer authentication + PID-file orphan reaping + non-blocking
+shutdown, concealed/large clipboard hygiene + `.currentHostOnly` transient paste + system-wide AX
+focus PID verification, mid-recording CoreAudio/Bluetooth HFP route-switch recovery, sleep/lock &
+swallowed-modifier recovery, LLM redirect blocking, corrupt vocabulary/phrase auto-backup, and
+seamless `UserDefaults`/Keychain migration from `v0.3.0`), relaxed pause chunking & 3 punctuation
+styles (`Smart Punctuation`, `Space on Pause`, `No Punctuation`), 3-step guided onboarding with
+hardware-tier ASR model recommendation (`recommendedASRProfile`), Ed25519-signed update manifests
+with pinned `LineaUpdatePublicKey` + Apple Developer Team ID DMG verification + default official
+manual update feed URL, zero-dependency pure-Python RFC 8032 manifest signing
+(`scripts/create-update-manifest.sh`), offline Mac `.app` notarization stapling prior to DMG
+creation (`scripts/notarize.sh`, `Makefile`, `.github/workflows/release.yml`), and post-release P1
+hardening (mouse-click chord protection, Input Monitoring checks & upgrade re-grant guidance,
+multi-monitor & notch-safe HUD cohesion, incognito history mode + launch-time retention, mirror
+auto-retry/fallback + stale `.part` cleanup, active-context/LLM secret redaction, Voice-to-Edit
+`<think>`/fence stripping & intent tightening, and personal vocabulary canonical priority).
+
+- **GitHub Actions LibreSSL Parity, Build, Lint, Coverage & Unit/UI/Capture Gates**:
+  - `PATH="/usr/bin:/bin:/usr/sbin:/sbin" make lint coverage` passed with exit code 0 under Swift 6
+    strict concurrency (`-O -warnings-as-errors -strict-concurrency=complete`) with zero Homebrew
+    tools on `PATH` (proving `scripts/create-update-manifest.sh` pure-Python Ed25519 signing and
+    `Tests/UpdateRegression.swift` match `macos-15` CI runners).
+  - Post-P1 core coverage: **79.52%** lines (`13,068` total / `2,676` missed) / **81.21%**
+    functions / **75.79%** regions (`>= 70%` gate; `DynamicContext.swift` `91.08%`,
+    `ModelDownloader.swift` `83.44%`, `WorkspaceVocabulary.swift` `93.80%`; excludes coordinator
+    and native UI views; pre-P1 baseline `101bf1d` was `78.46%` lines / `80.52%` functions).
+  - Full dual-architecture compile (`make compile-check` `arm64` + `swiftc -target x86_64-apple-macosx13.0`),
+    `make test-menu`, `make test-hud`, and `make test-capture` (13 real-hardware capture checks):
+    all **PASS** with zero warnings.
+- **Smoke, Capture E2E & Speech Quality Gates**:
+  - `make build` (`codesign --verify --deep --strict`), `--self-test-capture` (`SELF_TEST PASS`),
+    and `make smoke` (`App launch smoke passed`, zero orphan `qwen-asr` processes after `SIGTERM`):
+    **PASS**.
+  - `scripts/test-capture-e2e.sh "build/Linea Lite.app"`: **4/4 PASS**.
+  - `make test-quality` (`qwen3-asr-0.6b`): **6/7** benchmarks `CER 0.0000` (mixed short sentence
+    `0.0244`); 3-segment controlled long-audio pipeline **PASS** (`CER 0.0000`).
+- **100-Round Real-Model ASR Endurance (`scripts/stress-100.sh`, Apple Silicon `arm64`, `CRISPASR_API_KEYS` Bearer auth, 27 live previews + 20 cancel bursts / 30 cancelled tasks)**:
+  - `qwen3-asr-0.6b-q4_k.gguf` (post-P1 full QA gate): **100/100 PASS** (0 failed) in `20.1 s`;
+    warm final `P50 130.9 ms` / `P95 358.3 ms`; live preview `27/27` (`P50 65.1 ms`); cancel drain
+    `P50 3.6 ms` (0 post-cancel failures); post-processing `P50 0.2 ms`; `qwen-asr` RSS
+    `1040.6 -> 964.4 MB` (`-76.2 MB`); child/host open FDs `+0` (`9 -> 9` / `7 -> 7`); orphan
+    `qwen-asr` processes `0`; stray temp files `0`.
+  - `qwen3-asr-0.6b-q4_k.gguf` (initial `0.4.0` clean run / release `101bf1d`): **100/100 PASS**
+    in `19.8 s`; warm final `P50 130.4 ms` / `P95 356.3 ms`; live preview `P50 65.8 ms`; cancel
+    drain `P50 2.0 ms`; post-processing `P50 0.1 ms`; RSS delta `+9.3 MB` (`1042.5 -> 1051.8 MB`,
+    release build `-47.8 MB`, `987.3 -> 939.5 MB`); open FDs `+0`; orphans `0`; stray temp files `0`.
+  - `qwen3-asr-1.7b-q8_0.gguf`: **100/100 PASS** in `52.1 s`; warm final `P50 399.8 ms` /
+    `P95 789.3 ms`; RSS delta `-20.0 MB`; open FDs `+0`; orphans `0`.
+- **Packaging, Notarization & Pure-Python Ed25519 Manifest Verification**:
+  - Universal model-free `build/Linea-Lite-0.4.0-macos-universal.dmg` (`30,434,884` bytes, SHA-256
+    `673e311f2f108c9761b9518922b5461522a9f499a3ec72e3c08bcc8136f13b5e`, `arm64 + x86_64`, `minos 13.0`,
+    zero `*.gguf`/`*.bin` files) signed with Developer ID Application + Hardened Runtime + Apple
+    Timestamp, notarized via Apple Notary Service (submission
+    `461e2ce2-394d-4ca8-a6a8-af4597e3da87`), and Gatekeeper-accepted (`spctl --assess` ->
+    `source=Notarized Developer ID`).
+  - Updated `scripts/notarize.sh`, `Makefile` (`package` / `release`), and
+    `.github/workflows/release.yml` so `NOTARY_PROFILE` notarizes and staples `build/Linea Lite.app`
+    before creating the DMG (offline Mac Gatekeeper readiness) and then notarizes & staples the
+    final `.dmg`.
+  - Verified `scripts/create-update-manifest.sh` pure-Python RFC 8032 Ed25519 signer under stripped
+    `PATH=/usr/bin:/bin`: RFC 8032 Section 7.1 test vectors 1–3 matched byte-for-byte;
+    `Tests/UpdateRegression.swift` passed; raw 32-byte base64 seed and PKCS#8 PEM/DER (v1 & v2)
+    keys all verified with Swift `CryptoKit.Curve25519.Signing` (including exact match against
+    pinned `LineaUpdatePublicKey` `oEONA4lmuKcNsMLoMcTbAnAExrYV+G1aXSuuvK7oGzM=`).
+- Limits: physical Intel hardware and macOS 13–15 UI visuals rely on GitHub Actions CI (`macos-15` +
+  `macos-15-intel`) & `#available` fallbacks rather than physical Ventura/Intel hardware in this run.
+
 # 0.3.0 Multi-Engine Model Downloads, Minimalist Liquid Glass Dashboard & Open-Source Release
 
 Local run: 2026-12-23. Added 4-engine local ASR support (`SenseVoice-Small`, `Whisper-Large-v3-Turbo`,

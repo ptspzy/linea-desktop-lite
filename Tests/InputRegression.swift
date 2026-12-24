@@ -166,6 +166,60 @@ func runInputRegressionTests() async throws {
   precondition(chordState.transition(to: false) == nil, "releasing chord-cancelled modifier must not trigger .released/latch")
   precondition(chordState.transition(to: true) == .pressed && chordState.transition(to: false) == .released, "next standalone modifier press works normally")
 
+  // Mouse-click chord protection: Right Command/Option + Left/Right/Other click cancels active hold without latching.
+  for chordType: NSEvent.EventType in [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown] {
+    precondition(isModifierChordEventType(chordType), "\(chordType) must qualify as a modifier chord event")
+  }
+  for nonChordType: NSEvent.EventType in [.flagsChanged, .leftMouseUp, .rightMouseUp, .mouseMoved, .scrollWheel] {
+    precondition(!isModifierChordEventType(nonChordType), "\(nonChordType) must not cancel modifier holds")
+  }
+  for clickType: NSEvent.EventType in [.leftMouseDown, .rightMouseDown, .otherMouseDown] {
+    var mouseChord = PushToTalkState()
+    var dictationState = DictationShortcutState()
+    var cancelCalls = 0
+    precondition(mouseChord.transition(to: true) == .pressed)
+    precondition(dictationState.press(at: 10.0) == .start)
+    precondition(mouseChord.handleChordInterrupt(eventType: clickType, hasCustomShortcut: false) {
+      cancelCalls += 1
+      dictationState.reset()
+      return true
+    })
+    precondition(cancelCalls == 1 && mouseChord.chordCancelled)
+    // Duplicate clicks during the same hold must not re-invoke cancelActiveSession.
+    precondition(!mouseChord.handleChordInterrupt(eventType: clickType, hasCustomShortcut: false) {
+      cancelCalls += 1
+      return true
+    })
+    precondition(cancelCalls == 1)
+    // Releasing the modifier shortly after a mouse click must NEVER trigger .released or latched recording.
+    precondition(mouseChord.transition(to: false) == nil)
+    precondition(!dictationState.isLatched && !dictationState.wantsRecording)
+    // Next standalone modifier tap/hold works normally.
+    precondition(mouseChord.transition(to: true) == .pressed && mouseChord.transition(to: false) == .released)
+  }
+  // Custom shortcuts, inactive/latched holds, and declined cancellations must ignore mouse clicks.
+  var customModeState = PushToTalkState()
+  precondition(customModeState.transition(to: true) == .pressed)
+  var unexpectedCancels = 0
+  precondition(!customModeState.handleChordInterrupt(eventType: .leftMouseDown, hasCustomShortcut: true) {
+    unexpectedCancels += 1
+    return true
+  })
+  precondition(unexpectedCancels == 0 && !customModeState.chordCancelled)
+  precondition(customModeState.transition(to: false) == .released)
+
+  var idleClickState = PushToTalkState()
+  precondition(!idleClickState.handleChordInterrupt(eventType: .leftMouseDown, hasCustomShortcut: false) {
+    unexpectedCancels += 1
+    return true
+  })
+  precondition(unexpectedCancels == 0)
+
+  var longHoldState = PushToTalkState()
+  precondition(longHoldState.transition(to: true) == .pressed)
+  precondition(!longHoldState.handleChordInterrupt(eventType: .leftMouseDown, hasCustomShortcut: false) { false })
+  precondition(!longHoldState.chordCancelled && longHoldState.transition(to: false) == .released)
+
   let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
   defer { try? FileManager.default.removeItem(at: directory) }

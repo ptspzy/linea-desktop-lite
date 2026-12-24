@@ -32,17 +32,17 @@ struct CapturedContextSnapshot: Equatable, Sendable {
       parts.append(app)
     }
     if let title = windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
-      parts.append(title)
+      parts.append(redactedSensitiveContext(title))
     }
     if let doc = documentPath?.trimmingCharacters(in: .whitespacesAndNewlines), !doc.isEmpty {
       let url = URL(fileURLWithPath: doc)
       let fileName = url.lastPathComponent
       let parent = url.deletingLastPathComponent().lastPathComponent
       let compact = [parent, fileName].filter { !$0.isEmpty && $0 != "/" }.joined(separator: "/")
-      if !compact.isEmpty { parts.append(compact) }
+      if !compact.isEmpty { parts.append(redactedSensitiveContext(compact)) }
     }
     if let surrounding = surroundingText?.trimmingCharacters(in: .whitespacesAndNewlines), !surrounding.isEmpty {
-      parts.append(surrounding)
+      parts.append(redactedSensitiveContext(surrounding))
     }
     return parts.joined(separator: "\n")
   }
@@ -316,6 +316,7 @@ private let contextStopWords: Set<String> = [
   "january", "february", "march", "april", "june", "july", "august", "september", "october", "november", "december",
   "hello", "thanks", "please", "sorry", "today", "tomorrow", "yesterday", "morning", "evening",
   "project", "workspace", "folder", "window", "screen", "system", "update", "search", "inbox",
+  "redacted",
 ]
 
 private let contextCodeExtensions: Set<String> = [
@@ -340,10 +341,67 @@ private let genericIdentifierStemStopWords: Set<String> = [
   "store", "state", "index", "item", "items", "list", "text", "info", "type", "types", "manager",
 ]
 
+private struct SensitiveContextRule: Sendable {
+  let expression: NSRegularExpression
+  let template: String
+
+  init(_ pattern: String, template: String = "[REDACTED]") {
+    self.expression = try! NSRegularExpression(pattern: pattern)
+    self.template = template
+  }
+}
+
+private let sensitiveContextRedactionRules: [SensitiveContextRule] = [
+  // JWT tokens (3 dot-separated base64url segments starting with eyJ)
+  SensitiveContextRule(#"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"#),
+  // OpenAI / Anthropic / Stripe secret keys
+  SensitiveContextRule(#"(?<![A-Za-z0-9-])sk-[A-Za-z0-9_-]{16,}"#),
+  SensitiveContextRule(#"(?<![A-Za-z0-9_])(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}"#),
+  // GitHub classic & fine-grained tokens
+  SensitiveContextRule(#"(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9_]{16,}"#),
+  SensitiveContextRule(#"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}"#),
+  // AWS access key IDs
+  SensitiveContextRule(#"(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])"#),
+  // Google API keys
+  SensitiveContextRule(#"(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{20,}"#),
+  // Slack tokens
+  SensitiveContextRule(#"(?<![A-Za-z0-9])xox[baprs]-[0-9A-Za-z-]{10,}"#),
+  // Authorization Bearer tokens
+  SensitiveContextRule(#"(?i)\bBearer\s+(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{6,}"#, template: "Bearer [REDACTED]"),
+  // Quoted & unquoted credential assignments (password=..., api_key=..., access_token=..., etc.)
+  SensitiveContextRule(
+    #"(?i)(\b[A-Za-z0-9_.-]*(?:password|passwd|client_secret|api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|private[_-]?key)["']?\s*[:=]\s*)(?:"(?!\[REDACTED\]")[^"\r\n]{1,256}"|'(?!\[REDACTED\]')[^'\r\n]{1,256}')"#,
+    template: #"$1"[REDACTED]""#
+  ),
+  SensitiveContextRule(
+    #"(?i)(\b[A-Za-z0-9_.-]*(?:password|passwd|client_secret|api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|private[_-]?key)\s*[:=]\s*)(?!\[REDACTED\])([^\s&;,"'`)\]}]+)"#,
+    template: "$1[REDACTED]"
+  ),
+]
+
+/// Strips obvious API keys, access tokens, JWTs, Bearer headers, and password assignments from
+/// screen/window context before extracting hotwords or attaching context to LLM requests.
+func redactedSensitiveContext(_ text: String) -> String {
+  guard !text.isEmpty else { return text }
+  return autoreleasepool {
+    var current = text
+    for rule in sensitiveContextRedactionRules {
+      let range = NSRange(current.startIndex..<current.endIndex, in: current)
+      current = rule.expression.stringByReplacingMatches(
+        in: current,
+        range: range,
+        withTemplate: rule.template
+      )
+    }
+    return current
+  }
+}
+
 /// Extracts distinctive technical identifiers, CamelCase product names, hyphen/underscore slugs,
 /// and acronyms directly visible in the active window title or focused input box.
 func extractContextIdentifiers(from text: String, maxCount: Int = 12) -> [String] {
   guard !text.isEmpty, maxCount > 0 else { return [] }
+  let text = redactedSensitiveContext(text)
   var seen = Set<String>()
   var results: [String] = []
   results.reserveCapacity(min(maxCount, 12))

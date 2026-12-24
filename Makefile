@@ -89,6 +89,13 @@ compile-check:
 
 package: test build-universal
 	test -z "$$(find "$(APP_DIR)" -type f \( -name '*.gguf' -o -name '*.bin' \) -print -quit)"
+	@if [ -n "$(NOTARY_PROFILE)" ]; then \
+		case "$(SIGN_IDENTITY)" in \
+			"Developer ID Application:"*) ;; \
+			*) echo "NOTARY_PROFILE requires SIGN_IDENTITY='Developer ID Application: ...'" >&2; exit 1 ;; \
+		esac; \
+		NOTARY_PROFILE="$(NOTARY_PROFILE)" ./scripts/notarize.sh "$(APP_DIR)"; \
+	fi
 	rm -rf "$(PACKAGE_DIR)" "$(DMG)"
 	mkdir -p "$(PACKAGE_DIR)"
 	ditto "$(APP_DIR)" "$(PACKAGE_DIR)/$(APP_NAME).app"
@@ -102,6 +109,9 @@ package: test build-universal
 		codesign --verify --strict --verbose=2 "$(DMG)"; \
 	fi
 	hdiutil verify "$(DMG)"
+	@if [ -n "$(NOTARY_PROFILE)" ]; then \
+		NOTARY_PROFILE="$(NOTARY_PROFILE)" ./scripts/notarize.sh "$(DMG)"; \
+	fi
 	@echo "$(DMG)"
 
 smoke:
@@ -158,7 +168,7 @@ verify:
 	$(MAKE) test-menu
 	$(MAKE) test-hud
 	$(MAKE) test-capture
-	$(MAKE) package
+	$(MAKE) package NOTARY_PROFILE=""
 	$(MAKE) smoke
 	$(MAKE) test-capture-e2e
 	$(MAKE) test-quality
@@ -176,13 +186,12 @@ release:
 	$(MAKE) test-menu
 	$(MAKE) test-hud
 	$(MAKE) test-capture
-	$(MAKE) package SIGN_IDENTITY="$(SIGN_IDENTITY)" SIGN_FLAGS="--options runtime --timestamp"
+	$(MAKE) package SIGN_IDENTITY="$(SIGN_IDENTITY)" SIGN_FLAGS="--options runtime --timestamp" NOTARY_PROFILE="$(NOTARY_PROFILE)"
 	$(MAKE) smoke
 	$(MAKE) test-capture-e2e
 	$(MAKE) test-quality
 	$(MAKE) test-quality-gates
 	$(MAKE) test-quality-x86
-	NOTARY_PROFILE="$(NOTARY_PROFILE)" ./scripts/notarize.sh "$(DMG)"
 
 runtime-arm64:
 	./scripts/build-qwen-runtime.sh macos-arm64

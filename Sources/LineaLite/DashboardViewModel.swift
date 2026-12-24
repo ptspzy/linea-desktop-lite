@@ -72,6 +72,7 @@ final class DashboardViewModel: ObservableObject {
   @Published var hasFailedRecordingToRetry: Bool = false
   @Published var microphoneAuthorized: Bool = false
   @Published var accessibilityAuthorized: Bool = false
+  @Published var inputMonitoringAuthorized: Bool = false
 
   // Shortcut & Audio
   @Published var shortcutChoice: PushToTalkShortcut = .rightOption
@@ -146,6 +147,7 @@ final class DashboardViewModel: ObservableObject {
   var onDiscardFailedRecording: (() -> Void)?
   var onFixMicrophone: (() -> Void)?
   var onFixAccessibility: (() -> Void)?
+  var onFixInputMonitoring: (() -> Void)?
 
   var onSelectShortcutChoice: ((PushToTalkShortcut) -> Void)?
   var onRecordCustomShortcut: (() -> Void)?

@@ -63,6 +63,16 @@ private let personalVocabularyURL = defaultPersonalVocabularyURL
 private let quickPhrasesURL = defaultQuickPhrasesURL
 #endif
 
+private let defaultOfficialUpdateManifestURL = "https://github.com/ptspzy/linea-desktop-lite/releases/latest/download/update-manifest.json"
+
+@MainActor
+private func resolvedUpdateManifestURL(defaults: UserDefaults = appDefaults) -> String {
+  if let stored = defaults.object(forKey: "updateManifestURL") as? String {
+    return stored.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+  return defaultOfficialUpdateManifestURL
+}
+
 private struct DictationResult {
   let transcript: String
   let audioDuration: TimeInterval
@@ -239,7 +249,13 @@ private final class PushToTalkKey {
   func register() -> Bool {
     let bindingReady = updateShortcut(shortcut, custom: customShortcut)
     guard globalMonitor == nil, localMonitor == nil else { return bindingReady }
-    let events: NSEvent.EventTypeMask = [.flagsChanged, .keyDown]
+    let events: NSEvent.EventTypeMask = [
+      .flagsChanged,
+      .keyDown,
+      .leftMouseDown,
+      .rightMouseDown,
+      .otherMouseDown,
+    ]
     globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: events) { [weak self] event in
       self?.enqueue(event)
     }
@@ -276,9 +292,9 @@ private final class PushToTalkKey {
   }
 
   nonisolated private func enqueue(_ event: NSEvent) {
-    let keyCode = event.keyCode
-    let flags = event.modifierFlags
     let type = event.type
+    let flags = event.modifierFlags
+    let keyCode: UInt16 = (type == .keyDown || type == .keyUp || type == .flagsChanged) ? event.keyCode : 0
     let isRepeat = type == .keyDown && event.isARepeat
     if Thread.isMainThread {
       MainActor.assumeIsolated {
@@ -293,17 +309,21 @@ private final class PushToTalkKey {
 
   private func handle(keyCode: UInt16, flags: NSEvent.ModifierFlags, type: NSEvent.EventType, isRepeat: Bool) {
     guard !isSuspended else { return }
-    if type == .keyDown {
-      if keyCode == 53 {
-        onCancel()
-        resetState()
-        return
-      }
-      // If the user presses a non-modifier key while holding a modifier-only shortcut (e.g. Right Option + Arrow
-      // or Right Command + C), only suppress release when AppDelegate actually aborts the brief hold.
-      if customShortcut == nil, !isRepeat, state.isPressed, !state.chordCancelled, onChordCancel() {
-        _ = state.cancelActiveHoldForChord()
-      }
+    if type == .keyDown && keyCode == 53 {
+      onCancel()
+      resetState()
+      return
+    }
+    // If the user presses a non-modifier key or clicks the mouse while holding a modifier-only shortcut
+    // (e.g. Right Option + Arrow, Right Command + Click, Right Option + Click), cancel the active hold
+    // so releasing the modifier never triggers latched recording.
+    if isModifierChordEventType(type) {
+      _ = state.handleChordInterrupt(
+        eventType: type,
+        isRepeat: isRepeat,
+        hasCustomShortcut: customShortcut != nil,
+        cancelActiveSession: onChordCancel
+      )
       return
     }
     guard type == .flagsChanged else { return }
@@ -1659,6 +1679,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     action: #selector(fixAccessibilityPermission(_:)),
     keyEquivalent: ""
   )
+  private let inputMonitoringMenuItem = NSMenuItem(
+    title: "Input Monitoring",
+    action: #selector(fixInputMonitoringPermission(_:)),
+    keyEquivalent: ""
+  )
   private let workspaceStatusMenuItem = NSMenuItem()
   private let chooseWorkspaceMenuItem = NSMenuItem(
     title: "Choose Workspace...",
@@ -2237,6 +2262,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     settings.addItem(microphoneMenuItem)
     accessibilityMenuItem.target = self
     settings.addItem(accessibilityMenuItem)
+    inputMonitoringMenuItem.target = self
+    settings.addItem(inputMonitoringMenuItem)
     settings.addItem(NSMenuItem.separator())
     workspaceStatusMenuItem.isEnabled = false
     settings.addItem(workspaceStatusMenuItem)
@@ -2255,7 +2282,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     settings.addItem(NSMenuItem.separator())
     let retention = NSMenu()
     retention.autoenablesItems = false
-    for (days, title) in [(0, "最近 500 条（默认）"), (7, "7 天"), (30, "30 天"), (90, "90 天")] {
+    for (days, title) in [
+      (HistoryRetention.never.rawValue, "不保存历史（无痕模式）"),
+      (HistoryRetention.keep500.rawValue, "最近 500 条（默认）"),
+      (HistoryRetention.days7.rawValue, "7 天"),
+      (HistoryRetention.days30.rawValue, "30 天"),
+      (HistoryRetention.days90.rawValue, "90 天"),
+    ] {
       let item = NSMenuItem(title: title, action: #selector(setHistoryRetention(_:)), keyEquivalent: "")
       item.target = self
       item.tag = days
@@ -2943,7 +2976,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         llmApplied: llmApplied ? true : nil
       ))
       if inserted == nil {
-        self.status = saved ? "复制失败，请从历史重新复制" : "复制和历史保存均失败，请重试"
+        self.status = self.history.retention == .never
+          ? "复制失败（无痕模式未保存历史）"
+          : (saved ? "复制失败，请从历史重新复制" : "复制和历史保存均失败，请重试")
       } else if !saved {
         self.status = inserted == true ? "已发送粘贴，但历史保存失败" : "已复制，但历史保存失败"
       } else {
@@ -3262,13 +3297,31 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
   @objc private func setHistoryRetention(_ sender: NSMenuItem) {
     guard let retention = HistoryRetention(rawValue: sender.tag), retention != history.retention else { return }
     let alert = NSAlert()
-    alert.messageText = "更改历史保存期限？"
-    alert.informativeText = "\(retention.title)。超出期限的现有记录将永久删除，对应统计也会更新。"
-    alert.addButton(withTitle: "确认更改")
-    alert.addButton(withTitle: "取消")
+    if retention == .never {
+      alert.messageText = "开启无痕模式？"
+      alert.informativeText = "将永久清空现有本地听写历史与统计，且后续听写不再保存任何历史记录。个人词库不受影响。"
+      alert.addButton(withTitle: "开启无痕模式")
+      alert.addButton(withTitle: "取消")
+    } else {
+      alert.messageText = "更改历史保存期限？"
+      alert.informativeText = "\(retention.title)。超出期限的现有记录将永久删除，对应统计也会更新。"
+      alert.addButton(withTitle: "确认更改")
+      alert.addButton(withTitle: "取消")
+    }
     NSApp.activate(ignoringOtherApps: true)
     guard alert.runModal() == .alertFirstButtonReturn else { return }
-    status = history.setRetention(retention) ? "历史保存期限已更新" : "修改失败，原设置已保留"
+    if retention == .never {
+      lastPolishedDelivery = nil
+    }
+    let updated = history.setRetention(retention)
+    status = updated
+      ? (retention == .never ? "已开启无痕模式（不保存历史）" : "历史保存期限已更新")
+      : "修改失败，原设置已保留"
+    if updated {
+      dashboardViewModel.showToast(
+        retention == .never ? "已开启无痕模式，现有历史已清空" : "历史保存期限已更新"
+      )
+    }
     refreshMenu()
   }
 
@@ -3380,10 +3433,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     guard downloadTask == nil else { return }
     let alert = NSAlert()
     alert.messageText = "更新地址"
-    alert.informativeText = "仅填写你信任的 HTTPS 版本清单地址。留空可关闭网络更新；语音识别始终在本地完成。"
+    alert.informativeText = "仅在手动点击「检查更新」时请求该 HTTPS 版本清单地址。清空并保存可永久关闭网络更新；语音识别始终在本地完成。"
     let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 360, height: 26))
-    field.stringValue = appDefaults.string(forKey: "updateManifestURL") ?? ""
-    field.placeholderString = "https://…/update.json"
+    field.stringValue = resolvedUpdateManifestURL()
+    field.placeholderString = defaultOfficialUpdateManifestURL
     alert.accessoryView = field
     alert.addButton(withTitle: "保存")
     alert.addButton(withTitle: "取消")
@@ -3392,7 +3445,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     let value = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     do {
       if value.isEmpty {
-        appDefaults.removeObject(forKey: "updateManifestURL")
+        appDefaults.set("", forKey: "updateManifestURL")
       } else {
         _ = try AppUpdate.validatedHTTPSURL(value)
         appDefaults.set(value, forKey: "updateManifestURL")
@@ -3404,7 +3457,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
   @objc private func checkForUpdates(_ sender: Any?) {
     guard downloadTask == nil else { return }
-    guard let value = appDefaults.string(forKey: "updateManifestURL"),
+    let value = resolvedUpdateManifestURL()
+    guard !value.isEmpty,
           let endpoint = try? AppUpdate.validatedHTTPSURL(value) else {
       configureUpdateSource(nil)
       return
@@ -4057,6 +4111,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     openPrivacySettings("Privacy_Accessibility")
   }
 
+  @objc private func fixInputMonitoringPermission(_ sender: Any?) {
+    guard !CGPreflightListenEventAccess() else {
+      refreshMenu()
+      return
+    }
+    _ = CGRequestListenEventAccess()
+    openPrivacySettings("Privacy_ListenEvent")
+  }
+
   private func openPrivacySettings(_ pane: String) {
     guard let url = URL(
       string: "x-apple.systempreferences:com.apple.preference.security?\(pane)"
@@ -4181,7 +4244,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     let microphoneStatus = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
       ? "Allowed"
       : "Needs attention"
-    let accessibilityStatus = AXIsProcessTrusted() ? "Allowed" : "Needs attention"
+    let accessibilityTrusted = AXIsProcessTrusted()
+    let inputMonitoringTrusted = CGPreflightListenEventAccess()
+    let accessibilityStatus = accessibilityTrusted
+      ? "Allowed"
+      : "Needs attention (若升级/重签后已勾选仍未生效，请先点「−」移除再点「+」重新添加)"
+    let inputMonitoringStatus = inputMonitoringTrusted
+      ? "Allowed"
+      : "Needs attention (全局快捷键与组合键防误触需允许输入监控)"
     return """
     Linea Lite \(version)
     Architecture: \(architecture)
@@ -4200,6 +4270,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     LLM correction: \(llmCorrectionConfig.summaryLabel) (Context: \(llmCorrectionConfig.sendWindowContext ? "On" : "Off"), Custom prompts: \(llmCorrectionConfig.customPrompts.customizedCount))
     Microphone: \(microphoneStatus)
     Accessibility: \(accessibilityStatus)
+    Input Monitoring: \(inputMonitoringStatus)
     macOS: \(ProcessInfo.processInfo.operatingSystemVersionString)
     Shortcut: \(shortcutTitle)
 
@@ -4339,8 +4410,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
       statusItem.button?.title = "… Linea"
     } else {
       let todayCount = history.todayCount()
-      statusItem.button?.title = "Linea \(todayCount)"
-      statusItem.button?.toolTip = "Linea Lite · 今日 \(todayCount) 条"
+      if history.retention == .never {
+        statusItem.button?.title = "Linea"
+        statusItem.button?.toolTip = "Linea Lite · 无痕模式（不保存历史）"
+      } else {
+        statusItem.button?.title = "Linea \(todayCount)"
+        statusItem.button?.toolTip = "Linea Lite · 今日 \(todayCount) 条"
+      }
     }
     statusMenuItem.title = status
     if isDashboardVisible || forceFullMenu {
@@ -4466,14 +4542,27 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
       microphoneMenuItem.title = "麦克风：打开系统设置…"
       microphoneMenuItem.isEnabled = true
     }
-    accessibilityMenuItem.title = AXIsProcessTrusted()
+    let accessibilityTrusted = AXIsProcessTrusted()
+    let inputMonitoringTrusted = CGPreflightListenEventAccess()
+    accessibilityMenuItem.title = accessibilityTrusted
       ? "辅助功能：已授权"
       : "辅助功能：打开系统设置…"
-    accessibilityMenuItem.isEnabled = !AXIsProcessTrusted()
+    accessibilityMenuItem.toolTip = accessibilityTrusted
+      ? nil
+      : "若更新或重签后已勾选仍未生效，请先点「−」移除再点「+」重新添加"
+    accessibilityMenuItem.isEnabled = !accessibilityTrusted
+    inputMonitoringMenuItem.title = inputMonitoringTrusted
+      ? "输入监控：已授权"
+      : "输入监控：打开系统设置…"
+    inputMonitoringMenuItem.toolTip = inputMonitoringTrusted
+      ? nil
+      : "用于全局快捷键与组合键防误触；若已勾选仍未生效，请先点「−」移除再点「+」重新添加"
+    inputMonitoringMenuItem.isEnabled = !inputMonitoringTrusted
     workspaceStatusMenuItem.title = workspaceURL.map { "工作区：\($0.lastPathComponent)" }
       ?? "工作区：未选择"
     clearWorkspaceMenuItem.isEnabled = workspaceURL != nil
     clearHistoryMenuItem.isEnabled = !history.entries.isEmpty
+    retentionMenuItem.title = history.retention == .never ? "历史保存期限：无痕模式" : "历史保存期限"
     for item in retentionMenuItem.submenu?.items ?? [] {
       item.state = item.tag == history.retention.rawValue ? .on : .off
     }
@@ -4559,7 +4648,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
        let profile = QwenModelProfile(rawValue: rawProfile) {
       selectedModelProfile = profile
     }
-    if appDefaults.string(forKey: "updateManifestURL") == nil,
+    if appDefaults.object(forKey: "updateManifestURL") == nil,
        let manifest = config.updateManifestURL?.trimmingCharacters(in: .whitespacesAndNewlines),
        (try? AppUpdate.validatedHTTPSURL(manifest)) != nil {
       appDefaults.set(manifest, forKey: "updateManifestURL")
@@ -4637,6 +4726,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     vm.onDiscardFailedRecording = { [weak self] in self?.discardFailedRecording(nil) }
     vm.onFixMicrophone = { [weak self] in self?.fixMicrophonePermission(nil) }
     vm.onFixAccessibility = { [weak self] in self?.fixAccessibilityPermission(nil) }
+    vm.onFixInputMonitoring = { [weak self] in self?.fixInputMonitoringPermission(nil) }
 
     vm.onSelectShortcutChoice = { [weak self] choice in
       guard let self, !self.engine.isBusy, !self.isStarting, !self.isFinishing, !self.isDelivering else { return }
@@ -4985,7 +5075,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
       let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
       do {
         if value.isEmpty {
-          appDefaults.removeObject(forKey: "updateManifestURL")
+          appDefaults.set("", forKey: "updateManifestURL")
           self.dashboardViewModel.updateManifestURL = ""
           self.dashboardViewModel.updateStatusText = "网络更新已关闭"
         } else {
@@ -5004,7 +5094,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     vm.onCheckForUpdates = { [weak self] in
       guard let self else { return }
       let draft = self.dashboardViewModel.draftUpdateManifestURL.trimmingCharacters(in: .whitespacesAndNewlines)
-      let saved = (appDefaults.string(forKey: "updateManifestURL") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let saved = resolvedUpdateManifestURL()
       if !draft.isEmpty && draft != saved {
         if let err = self.dashboardViewModel.onSaveUpdateManifestURL?(draft) {
           self.dashboardViewModel.updateStatusText = "地址无效"
@@ -5036,6 +5126,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     vm.hasFailedRecordingToRetry = !engine.isBusy && !isStarting && !isFinishing && !isDelivering && engine.recovery.available() != nil
     vm.microphoneAuthorized = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     vm.accessibilityAuthorized = AXIsProcessTrusted()
+    vm.inputMonitoringAuthorized = CGPreflightListenEventAccess()
 
     vm.shortcutChoice = shortcutChoice
     vm.customShortcut = customShortcut
@@ -5073,7 +5164,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     vm.removeFillerWords = removeFillerWords
     vm.cjkLatinSpacing = cjkLatinSpacing
     vm.launchAtLogin = SMAppService.mainApp.status == .enabled
-    vm.updateManifestURL = appDefaults.string(forKey: "updateManifestURL") ?? ""
+    vm.updateManifestURL = resolvedUpdateManifestURL()
     vm.isCheckingUpdate = downloadTask != nil
   }
 

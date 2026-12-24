@@ -218,7 +218,105 @@ enum HUDRegression {
     hud.hide()
     precondition(!panel.isVisible && panel.contentView == nil, "Hidden HUD must release all animation layers")
     precondition(!hud.isLivePreviewVisible, "Hidden HUD must also dismiss live preview")
-    print("PASS: original responsive waveform, live subtitle preview, plain one-way progress without glow, 100-cycle HUD endurance and state cleanup")
+
+    // Multi-monitor anchor-screen cohesion & MacBook notch / visibleFrame clamping regressions.
+    let builtInFullscreenNotched = HUDScreenMetrics(
+      frame: NSRect(x: 0, y: 0, width: 1512, height: 982),
+      visibleFrame: NSRect(x: 0, y: 0, width: 1512, height: 982),
+      safeAreaTop: 37
+    )
+    let externalMonitor = HUDScreenMetrics(
+      frame: NSRect(x: 1512, y: 0, width: 2560, height: 1440),
+      visibleFrame: NSRect(x: 1512, y: 0, width: 2560, height: 1415),
+      safeAreaTop: 0
+    )
+    let screens = [builtInFullscreenNotched, externalMonitor]
+
+    // Anchor on external monitor wins over mouse on built-in display; both capsule & bubble stay on the SAME screen.
+    let externalAnchor = NSRect(x: 2400, y: 720, width: 2, height: 20)
+    let resolvedAnchorIdx = HUDLayout.resolveScreenIndex(
+      screens: screens,
+      anchorRect: externalAnchor,
+      mouseLocation: NSPoint(x: 400, y: 400),
+      keyWindowFrame: NSRect(x: 100, y: 100, width: 800, height: 600),
+      mainScreenIndex: 0
+    )
+    precondition(resolvedAnchorIdx == 1, "Anchor screen must take precedence over mouse and key window")
+    let cohesiveScreen = screens[resolvedAnchorIdx!]
+    let cohesiveCapsule = HUDLayout.capsuleFrame(pillSize: NSSize(width: 118, height: 30), on: cohesiveScreen)
+    let cohesiveBubble = HUDLayout.livePreviewFrame(
+      bubbleSize: NSSize(width: 320, height: 54),
+      capsuleFrame: cohesiveCapsule,
+      anchorRect: externalAnchor,
+      on: cohesiveScreen
+    )
+    precondition(externalMonitor.visibleFrame.contains(cohesiveCapsule), "Capsule must resolve onto anchor's screen")
+    precondition(externalMonitor.visibleFrame.contains(cohesiveBubble), "Live preview must resolve onto the SAME screen as capsule")
+    precondition(!builtInFullscreenNotched.frame.intersects(cohesiveCapsule))
+    precondition(!builtInFullscreenNotched.frame.intersects(cohesiveBubble))
+
+    // Screen fallback order when anchorRect is nil: mouse -> keyWindow -> main.
+    precondition(HUDLayout.resolveScreenIndex(
+      screens: screens, anchorRect: nil, mouseLocation: NSPoint(x: 2000, y: 500),
+      keyWindowFrame: NSRect(x: 100, y: 100, width: 400, height: 300), mainScreenIndex: 0
+    ) == 1, "Mouse screen wins when anchorRect is nil")
+    precondition(HUDLayout.resolveScreenIndex(
+      screens: screens, anchorRect: nil, mouseLocation: nil,
+      keyWindowFrame: NSRect(x: 1800, y: 300, width: 600, height: 400), mainScreenIndex: 0
+    ) == 1, "Key window screen wins when anchor and mouse are unavailable")
+    precondition(HUDLayout.resolveScreenIndex(
+      screens: screens, anchorRect: nil, mouseLocation: nil, keyWindowFrame: nil, mainScreenIndex: 0
+    ) == 0, "Main screen is final fallback")
+
+    // Fullscreen MacBook notch clamping: visibleFrame == frame, but safeAreaTop == 37 must still protect the notch!
+    let notchTopLimit = builtInFullscreenNotched.frame.maxY - builtInFullscreenNotched.safeAreaTop
+    precondition(builtInFullscreenNotched.safeVisibleFrame.maxY == notchTopLimit)
+    let notchCapsule = HUDLayout.capsuleFrame(pillSize: NSSize(width: 118, height: 30), on: builtInFullscreenNotched)
+    precondition(builtInFullscreenNotched.safeVisibleFrame.contains(notchCapsule))
+    for topAnchorY: CGFloat in [960, 930, 910] {
+      let highAnchor = NSRect(x: 756, y: topAnchorY, width: 2, height: 18)
+      let clampedBubble = HUDLayout.livePreviewFrame(
+        bubbleSize: NSSize(width: 300, height: 64),
+        capsuleFrame: notchCapsule,
+        anchorRect: highAnchor,
+        on: builtInFullscreenNotched
+      )
+      precondition(clampedBubble.maxY <= notchTopLimit, "Preview must never overlap MacBook notch even in fullscreen (y=\(topAnchorY))")
+      precondition(builtInFullscreenNotched.visibleFrame.contains(clampedBubble), "Preview must stay inside visibleFrame")
+    }
+
+    // Compact / tight vertical display: both capsule and unanchored bubble clamp strictly inside visibleFrame & below notch.
+    let tightNotched = HUDScreenMetrics(
+      frame: NSRect(x: 0, y: 0, width: 800, height: 120),
+      visibleFrame: NSRect(x: 0, y: 0, width: 800, height: 84),
+      safeAreaTop: 36
+    )
+    let tightCapsule = HUDLayout.capsuleFrame(pillSize: NSSize(width: 118, height: 30), on: tightNotched)
+    let tightBubble = HUDLayout.livePreviewFrame(
+      bubbleSize: NSSize(width: 240, height: 48),
+      capsuleFrame: tightCapsule,
+      anchorRect: nil,
+      on: tightNotched
+    )
+    precondition(tightNotched.safeVisibleFrame.contains(tightCapsule), "Capsule Y must clamp strictly inside visibleFrame")
+    precondition(tightNotched.safeVisibleFrame.contains(tightBubble), "Unanchored bubble Y must clamp strictly inside visibleFrame")
+
+    // Side Dock clamping: neither capsule nor anchored preview overlaps left Dock.
+    let leftDockScreen = HUDScreenMetrics(
+      frame: NSRect(x: 0, y: 0, width: 1440, height: 900),
+      visibleFrame: NSRect(x: 84, y: 0, width: 1356, height: 875),
+      safeAreaTop: 0
+    )
+    let dockCapsule = HUDLayout.capsuleFrame(pillSize: NSSize(width: 118, height: 30), on: leftDockScreen)
+    let dockBubble = HUDLayout.livePreviewFrame(
+      bubbleSize: NSSize(width: 280, height: 44),
+      capsuleFrame: dockCapsule,
+      anchorRect: NSRect(x: 90, y: 400, width: 2, height: 18),
+      on: leftDockScreen
+    )
+    precondition(leftDockScreen.visibleFrame.contains(dockCapsule) && leftDockScreen.visibleFrame.contains(dockBubble))
+
+    print("PASS: original responsive waveform, live subtitle preview, plain one-way progress without glow, 100-cycle HUD endurance, multi-monitor/notch clamping and state cleanup")
   }
 
   @MainActor @discardableResult
