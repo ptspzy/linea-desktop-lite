@@ -53,7 +53,7 @@ enum DashboardTab: String, CaseIterable, Identifiable, Sendable {
 @MainActor
 final class DashboardViewModel: ObservableObject {
   @Published var selectedTab: DashboardTab = .voiceInput
-  @Published var appVersion: String = "0.4.0"
+  @Published var appVersion: String = "0.4.1"
   @Published var teamName: String? = nil
   let hardwareRecommendation: HardwareASRRecommendation = recommendedASRProfile()
 

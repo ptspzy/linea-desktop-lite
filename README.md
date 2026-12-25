@@ -159,11 +159,11 @@ Generate an Ed25519-signed HTTPS manual update manifest after notarization (pure
 
 ```bash
 LINEA_UPDATE_SIGNING_KEY_FILE="$HOME/.config/linea-lite/update-signing-key.pem" \
-LINEA_UPDATE_RELEASE_NOTES="Release highlights for 0.4.0" \
+LINEA_UPDATE_RELEASE_NOTES="Release highlights for 0.4.1" \
 ./scripts/create-update-manifest.sh \
-  build/Linea-Lite-0.4.0-macos-universal.dmg \
-  0.4.0 \
-  https://releases.example.com/Linea-Lite-0.4.0-macos-universal.dmg \
+  build/Linea-Lite-0.4.1-macos-universal.dmg \
+  0.4.1 \
+  https://releases.example.com/Linea-Lite-0.4.1-macos-universal.dmg \
   13.0 > update-manifest.json
 ```
 

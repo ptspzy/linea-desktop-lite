@@ -133,11 +133,11 @@ make release \
 
 ```bash
 LINEA_UPDATE_SIGNING_KEY_FILE="$HOME/.config/linea-lite/update-signing-key.pem" \
-LINEA_UPDATE_RELEASE_NOTES="0.4.0 更新说明" \
+LINEA_UPDATE_RELEASE_NOTES="0.4.1 更新说明" \
 ./scripts/create-update-manifest.sh \
-  build/Linea-Lite-0.4.0-macos-universal.dmg \
-  0.4.0 \
-  https://releases.example.com/Linea-Lite-0.4.0-macos-universal.dmg \
+  build/Linea-Lite-0.4.1-macos-universal.dmg \
+  0.4.1 \
+  https://releases.example.com/Linea-Lite-0.4.1-macos-universal.dmg \
   13.0 > update-manifest.json
 ```
 
