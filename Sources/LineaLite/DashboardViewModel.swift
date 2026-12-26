@@ -133,6 +133,8 @@ final class DashboardViewModel: ObservableObject {
   @Published var removeFillerWords: Bool = false
   @Published var cjkLatinSpacing: Bool = true
   @Published var launchAtLogin: Bool = false
+  @Published var checkUpdatesOnLaunch: Bool = false
+  @Published var availableUpdateVersion: String? = nil
   @Published var updateManifestURL: String = ""
   @Published var draftUpdateManifestURL: String = ""
   @Published var isCheckingUpdate: Bool = false
@@ -193,10 +195,14 @@ final class DashboardViewModel: ObservableObject {
   var onToggleFillerWords: ((Bool) -> Void)?
   var onToggleCJKLatinSpacing: ((Bool) -> Void)?
   var onToggleLaunchAtLogin: ((Bool) -> Void)?
+  var onToggleCheckUpdatesOnLaunch: ((Bool) -> Void)?
   var onSaveUpdateManifestURL: ((String) -> String?)?
   var onCheckForUpdates: (() -> Void)?
   var onCancelUpdate: (() -> Void)?
   var onRefreshDiagnostics: (() -> Void)?
+  var onExportDiagnostics: (() -> Void)?
+  var onOpenFeedbackURL: (() -> Void)?
+  var onOpenLicenseURL: (() -> Void)?
 
   var hasActiveInstalledModel: Bool {
     installedModels[selectedModelProfile] != nil

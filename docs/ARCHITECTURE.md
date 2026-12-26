@@ -37,8 +37,11 @@ Linea Desktop Lite is a single-binary native macOS application (`AppKit` + `Swif
 | `LiveAudioSession.swift` | Low-latency `AVAudioEngine` capture across 3 modes (`nearFieldFocus`, `softGateOnly`, `standard`), arbitrary channel/format conversion (including 9-channel macOS VPIO `DiscreteInOrder`), and warm engine recycling. |
 | `AudioSegmentation.swift` | Silence-aware ~40s chunking with overlap, near-field soft gate, and in-memory WAV encoding. |
 | `LiveChunker.swift` | Pause-based streaming pre-recognition chunk scheduling during active recording. |
+| `DictationEngine.swift` | End-to-end audio capture, live chunk/preview streaming, warm engine recycling, and fail-safe ASR handoff. |
 | `CaptureRecovery.swift` | Owner-only (`0600`) temporary retention of failed recordings for 10-minute local retry and crash-stale cleanup. |
-| `PushToTalkState.swift` | Modifier-only tap/hold state machine, chord cancellation, and custom shortcut transitions. |
+| `CaptureSelfTest.swift` | Headless `--self-test-capture` verification for synthetic 9-channel VPIO and live hardware capture modes. |
+| `PushToTalkState.swift` | Modifier-only tap/hold state machine, chord cancellation (keyboard & mouse), and custom shortcut transitions. |
+| `PushToTalkKey.swift` | Global `NSEvent` + Carbon `EventHotKey` listener and active keyboard-layout `⌘V` keycode resolver. |
 
 ### Speech Recognition & Model Management
 
@@ -54,6 +57,7 @@ Linea Desktop Lite is a single-binary native macOS application (`AppKit` + `Swif
 | `TextCleanup.swift` | Local punctuation/paragraph/list formatting, spoken decimal/version/branch normalization, Pangu CJK-Latin spacing, filler-word cleanup, and pathological repetition rejection. |
 | `WorkspaceVocabulary.swift` | Built-in developer lexicon (150+ terms), workspace/package scanner, `.linea-vocabulary.json` & `personal-vocabulary.json` CRUD, and two-layer pinyin/Latin phonetic matching. |
 | `DynamicContext.swift` | Active window/caret/Git-branch context extraction (skipping secure password fields) and dynamic top-28 ASR hotword selection with 15-minute LRU boost. |
+| `FocusedContextReader.swift` | Single-pass batched Accessibility IPC reader for focused window title, document URL, non-secure surrounding/selected text, and caret anchor rect. |
 | `PromptAndPhraseStore.swift` | `QuickPhrase` CRUD & 0 ms exact-utterance expansion (`quick-phrases.json`), `SystemPromptKind`, `SystemPromptOverrides`, and style presets. |
 | `LLMPostProcessor.swift` | Opt-in Ollama/LM Studio/OpenAI-compatible polish, typo correction, Voice-to-Edit, Keychain API key storage, speculative local warmup, and anti-hallucination/anti-translation guardrails. |
 
@@ -63,9 +67,9 @@ Linea Desktop Lite is a single-binary native macOS application (`AppKit` + `Swif
 | --- | --- |
 | `PasteboardSupport.swift` | Pasteboard snapshot/restore (with size/promise guards) and transient-type marking. |
 | `HistoryStore.swift` | Local history storage, schema migration, retention policies (500 / 7d / 30d / 90d), corrupt-file backup, and 16-week activity aggregation. |
-| `AppUpdate.swift` | Opt-in manual HTTPS update manifest verification, size/trailer/SHA-256 checked DMG download with quarantine preserved. |
+| `AppUpdate.swift` | Opt-in HTTPS update manifest verification (Ed25519 signature + Apple Team ID + SHA-256) and quarantine-preserving DMG download. |
 | `SingleInstance.swift` | Advisory file lock preventing duplicate app processes. |
-| `main.swift` | `AppDelegate`, menu bar status item, global hotkeys, Accessibility paste orchestration, and `DashboardViewModel` wiring. |
+| `main.swift` | `AppDelegate`, menu bar status item, Accessibility paste orchestration, diagnostics export, and `DashboardViewModel` wiring. |
 
 ### Native UI (`AppKit` + `SwiftUI`)
 

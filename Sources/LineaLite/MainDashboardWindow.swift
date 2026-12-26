@@ -200,6 +200,10 @@ struct DashboardRootView: View {
         Circle()
           .fill(theme.warning)
           .frame(width: 6, height: 6)
+      } else if tab == .settings, viewModel.availableUpdateVersion != nil {
+        Circle()
+          .fill(theme.success)
+          .frame(width: 6, height: 6)
       }
     }
   }

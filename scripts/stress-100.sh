@@ -90,6 +90,7 @@ AFTER_PIDS="$WORK_DIR/after_qwen.pids"
 # Isolate TMPDIR for the runner so any stray linea-lite-* temp file created by QwenRuntime is caught deterministically.
 STATUS=0
 TMPDIR="$STRESS_TMP" \
+LINEA_QWEN_PID_FILE="$WORK_DIR/qwen-asr.pid" \
 LINEA_QWEN_RUNTIME="$RUNTIME" \
 LINEA_MODEL_PATH="$MODEL_PATH" \
 LINEA_MODEL_PROFILE="$MODEL_PROFILE" \

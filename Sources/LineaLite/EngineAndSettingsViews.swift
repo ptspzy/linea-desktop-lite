@@ -1394,8 +1394,21 @@ struct SettingsPageView: View {
         VStack(alignment: .leading, spacing: 10) {
           SectionTitleBar(title: "软件更新源", trailing: viewModel.updateStatusText)
 
+          if let availableVersion = viewModel.availableUpdateVersion {
+            LineaStatusNotice(
+              tone: .info,
+              message: "发现已通过 Ed25519 签名核验的新版本 v\(availableVersion)"
+            ) {
+              Button("查看并下载") {
+                viewModel.onCheckForUpdates?()
+              }
+              .buttonStyle(LineaQuietButtonStyle(compact: true))
+              .disabled(viewModel.isCheckingUpdate)
+            }
+          }
+
           LineaGroupedSurface {
-            SettingKeyValueRow("清单地址", caption: "仅手动检查 · 清空保存即关闭更新") {
+            SettingKeyValueRow("清单地址", caption: "仅在手动检查或开启下方静默检查时访问 · 清空保存即关闭更新") {
               VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                   TextField(
@@ -1420,6 +1433,20 @@ struct SettingsPageView: View {
                     .foregroundColor(theme.danger)
                 }
               }
+            }
+
+            HairlineDivider().padding(.leading, 16)
+
+            LineaSettingsRow(
+              "启动时静默检查更新",
+              caption: "默认关闭；开启后仅静默核验 Ed25519 签名清单，不自动下载或弹窗打扰"
+            ) {
+              Toggle("启动时静默检查更新", isOn: Binding(
+                get: { viewModel.checkUpdatesOnLaunch },
+                set: { viewModel.onToggleCheckUpdatesOnLaunch?($0) }
+              ))
+              .toggleStyle(.switch)
+              .labelsHidden()
             }
           }
         }
@@ -1477,6 +1504,11 @@ struct SettingsPageView: View {
               viewModel.onCopyText?(viewModel.diagnosticsReport)
             }
             .buttonStyle(LineaQuietButtonStyle(compact: true))
+
+            Button("导出诊断包…") {
+              viewModel.onExportDiagnostics?()
+            }
+            .buttonStyle(LineaQuietButtonStyle(compact: true))
           }
           .padding(.horizontal, 16)
           .padding(.vertical, 12)
@@ -1496,6 +1528,8 @@ struct SettingsPageView: View {
             .frame(height: 150)
           }
         }
+
+        aboutAndSupportSection(theme: theme)
       }
       .frame(maxWidth: 740, alignment: .leading)
       .padding(.horizontal, 32)
@@ -1539,6 +1573,51 @@ struct SettingsPageView: View {
         if !viewModel.inputMonitoringAuthorized {
           Button("输入监控") { viewModel.onFixInputMonitoring?() }
             .buttonStyle(LineaQuietButtonStyle(compact: true))
+        }
+      }
+    }
+  }
+
+  private func aboutAndSupportSection(theme: LineaTheme) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+      SectionTitleBar(title: "关于与支持")
+
+      LineaGroupedSurface {
+        LineaSettingsRow(
+          "Linea Lite v\(viewModel.appVersion)",
+          caption: "com.linea.lite · 本地离线语音输入 · Ed25519 签名更新校验"
+        ) {
+          Text("本地优先")
+            .font(.system(size: 11.5, design: .monospaced))
+            .foregroundColor(theme.muted)
+        }
+
+        HairlineDivider().padding(.leading, 16)
+
+        LineaSettingsRow(
+          "隐私与安全承诺",
+          caption: "录音与转写仅留存本机，API Key 存于系统钥匙串，不含任何埋点或遥测"
+        ) {
+          EmptyView()
+        }
+
+        HairlineDivider().padding(.leading, 16)
+
+        LineaSettingsRow(
+          "反馈与安全文档",
+          caption: "提交问题、建议或查阅离线安全与开源许可说明"
+        ) {
+          HStack(spacing: 8) {
+            Button("问题反馈") {
+              viewModel.onOpenFeedbackURL?()
+            }
+            .buttonStyle(LineaQuietButtonStyle(compact: true))
+
+            Button("安全与隐私") {
+              viewModel.onOpenLicenseURL?()
+            }
+            .buttonStyle(LineaQuietButtonStyle(compact: true))
+          }
         }
       }
     }

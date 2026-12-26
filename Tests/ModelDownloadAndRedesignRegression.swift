@@ -935,5 +935,15 @@ func runModelDownloadAndRedesignRegressionTests() async throws {
   )
   try redesignExpect(!FileManager.default.fileExists(atPath: autoOrphanPart.path), "downloadAndInstall auto-cleaned >7-day orphan .part file")
 
-  print("PASS: multi-engine ASR, model downloader & mirrors, quick phrases, vocab CRUD, and custom system prompts")
+  // 12. PID file isolation via LINEA_QWEN_PID_FILE keeps test harnesses isolated from live app PID file
+  let defaultPIDURL = resolvedQwenServerPIDFileURL(environment: [:])
+  try redesignExpect(defaultPIDURL.lastPathComponent == "qwen-asr.pid", "Default PID file ends in qwen-asr.pid")
+  try redesignExpect(defaultPIDURL.path.contains("/Linea Lite/"), "Default PID file resides under Linea Lite app support")
+  let customPIDPath = tempDir.appendingPathComponent("isolated-test.pid").path
+  let overriddenPIDURL = resolvedQwenServerPIDFileURL(environment: ["LINEA_QWEN_PID_FILE": "  \(customPIDPath) \n"])
+  try redesignExpect(overriddenPIDURL.path == customPIDPath, "LINEA_QWEN_PID_FILE overrides and trims custom PID file path")
+  let blankPIDURL = resolvedQwenServerPIDFileURL(environment: ["LINEA_QWEN_PID_FILE": "   \t\n  "])
+  try redesignExpect(blankPIDURL == defaultPIDURL, "Whitespace-only LINEA_QWEN_PID_FILE falls back to default PID file")
+
+  print("PASS: multi-engine ASR, model downloader & mirrors, quick phrases, vocab CRUD, custom system prompts, and PID isolation")
 }

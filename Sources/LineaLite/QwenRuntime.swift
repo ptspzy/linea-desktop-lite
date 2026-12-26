@@ -1337,9 +1337,19 @@ private func generateLoopbackBearerToken() -> String {
     + UUID().uuidString.replacingOccurrences(of: "-", with: "")
 }
 
-private let qwenServerPIDFileURL: URL = FileManager.default
-  .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-  .appendingPathComponent("Linea Lite/qwen-asr.pid")
+func resolvedQwenServerPIDFileURL(
+  environment: [String: String] = ProcessInfo.processInfo.environment
+) -> URL {
+  if let override = environment["LINEA_QWEN_PID_FILE"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+     !override.isEmpty {
+    return URL(fileURLWithPath: override)
+  }
+  return FileManager.default
+    .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    .appendingPathComponent("Linea Lite/qwen-asr.pid")
+}
+
+private var qwenServerPIDFileURL: URL { resolvedQwenServerPIDFileURL() }
 
 // Mutable process state is confined to queue; lightweight status mirrors live under stateLock
 // so @MainActor UI checks and app shutdown never block behind in-flight ASR inference.

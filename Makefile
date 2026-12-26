@@ -17,7 +17,7 @@ X86_QWEN_ASR_BIN ?= .runtime/macos-x86_64/qwen-asr
 ARM_APP_BIN := $(BUILD_DIR)/$(APP_NAME)-arm64
 X86_APP_BIN := $(BUILD_DIR)/$(APP_NAME)-x86_64
 SOURCES := $(wildcard Sources/LineaLite/*.swift)
-COVERAGE_SOURCES := $(filter-out Sources/LineaLite/main.swift Sources/LineaLite/CaptureHUD.swift Sources/LineaLite/HistoryMenuView.swift Sources/LineaLite/DashboardViewModel.swift Sources/LineaLite/MainDashboardWindow.swift Sources/LineaLite/LineaGlassTheme.swift Sources/LineaLite/CaptureAndInsightsViews.swift Sources/LineaLite/EngineAndSettingsViews.swift,$(SOURCES))
+COVERAGE_SOURCES := $(filter-out Sources/LineaLite/main.swift Sources/LineaLite/PushToTalkKey.swift Sources/LineaLite/DictationEngine.swift Sources/LineaLite/FocusedContextReader.swift Sources/LineaLite/CaptureSelfTest.swift Sources/LineaLite/CaptureHUD.swift Sources/LineaLite/HistoryMenuView.swift Sources/LineaLite/DashboardViewModel.swift Sources/LineaLite/MainDashboardWindow.swift Sources/LineaLite/LineaGlassTheme.swift Sources/LineaLite/CaptureAndInsightsViews.swift Sources/LineaLite/EngineAndSettingsViews.swift,$(SOURCES))
 TEST_SOURCES := $(COVERAGE_SOURCES) $(wildcard Tests/*.swift)
 
 .PHONY: build build-universal compile-check coverage lint run test ui-test-build test-menu test-hud test-capture test-capture-e2e test-quality test-quality-sensevoice test-quality-whisper test-quality-1.7b test-quality-gates test-quality-gates-1.7b test-quality-corpus test-quality-x86 smoke check verify package release runtime-arm64 runtime-x86_64 runtimes clean
